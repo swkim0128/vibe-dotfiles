@@ -576,9 +576,9 @@ def current_task(scope):
         if (len(processes) != 1 or processes[0].get("cwd") != cwd
                 or not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir()):
             raise ScopeError("parent pane and Codex cwd do not match")
-    cli = shutil.which("vibe") or str(Path.home() / ".local/bin/vibe")
+    cli = shutil.which("vibe-request-queue") or str(Path.home() / ".local/bin/vibe-request-queue")
     if not os.access(cli, os.X_OK):
-        raise ValueError("public vibe queue CLI unavailable")
+        raise ValueError("public vibe-request-queue CLI unavailable")
     timeout = float(scope.get("queue_timeout_seconds", 4))
     if not 0 < timeout <= 10:
         raise ValueError("invalid queue observation deadline")
@@ -589,7 +589,7 @@ def current_task(scope):
         if remaining <= 0:
             raise TimeoutError("queue observation deadline")
         identity_args = [] if read_only else ["--tool", "codex", "--conversation-id", native]
-        result = subprocess.run([cli, "queue", action, *map(str, args), *identity_args, "--json"], cwd=cwd,
+        result = subprocess.run([cli, action, *map(str, args), *identity_args, "--json"], cwd=cwd,
                                 capture_output=True, check=True, timeout=remaining)
         if len(result.stdout) > 1048576:
             raise ValueError("queue response too large")
@@ -597,7 +597,7 @@ def current_task(scope):
 
     scope["_phase"] = "queue_list"
     try:
-        listed = read("list", "--all")
+        listed = read("company-list", "--all")
     except (TimeoutError, subprocess.TimeoutExpired, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         if isinstance(error, subprocess.CalledProcessError) and not re.search(
                 r"\bdatabase (?:table )?is (?:locked|busy)\b", error.stderr or "", re.IGNORECASE):
@@ -607,64 +607,18 @@ def current_task(scope):
         scope["_phase"] = "queue_list"
         return {"state": "transient_failure", "binding": binding,
                 "error_type": type(error).__name__}
-    if isinstance(listed, dict):
-        if read_only:
-            if bound_parent(scope) != context:
-                raise ScopeError("TUI parent changed during public queue read")
-        else:
-            recheck_parent(scope, context)
-        return company_queue_projection(listed)
-    if not isinstance(listed, list):
-        raise ValueError("queue list contract unavailable")
-    for item in listed:
-        if not isinstance(item, dict) or type(item.get("id")) is not int:
-            raise ValueError("queue record identity unavailable")
-    listed = [item for item in listed if item.get("status") != "done"]
-    common_definition = scope.get("queue_default_definition")
-    if not isinstance(common_definition, dict) or common_definition.get("definition_id") != "common-workflow":
-        common_definition = None
-    if common_definition is None and any(
-           item.get("kind") == "request" and not (item.get("request_data") or {}).get("definition")
-           for item in listed):
-        try:
-            default = read("definition-default")
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            # Older queue binaries lack the public default definition command.
-            default = next((definition for item in listed
-                            if (definition := (item.get("request_data") or {}).get("definition"))
-                            and definition.get("definition_id") == "common-workflow"), None)
-        if isinstance(default, dict) and default.get("definition_id") == "common-workflow":
-            common_definition = default
-    records = []
-    for item in listed:
-        scope["_phase"] = "queue_projection"
-        full = item
-        metadata = full.get("request_data") or {}
-        execution = metadata.get("execution")
-        record = task_record(full, execution, common_definition if full.get("kind") == "request" else None)
-        records.append(record)
-    records.sort(key=lambda record: (record["priority"], record["id"]), reverse=True)
+    if not isinstance(listed, dict):
+        raise ValueError("company queue envelope unavailable; legacy fallback disabled")
     if read_only:
         if bound_parent(scope) != context:
             raise ScopeError("TUI parent changed during public queue read")
     else:
         recheck_parent(scope, context)
-        try:
-            publish_sidebar_queue(socket_path, generation, parent, harness, native, listed)
-        except (OSError, ValueError, TypeError, KeyError):
-            pass  # A display cache failure must not change the queue result.
-    return {"state": "observed", "binding": binding, "thread": native,
-            "read_only": read_only,
-            "reason": "부모 공식 대화 미연결 · 공개 큐 조회 전용" if read_only else None,
-            "view": "queue", "total": len(listed),
-            "company_api": {"api_version": COMPANY_QUEUE_API_VERSION, "contract_ready": True, "api_ready": False},
-            "queued_count": sum(record["queue_status"] == "queued" for record in records),
-            "review_count": sum(record["needs_review"] for record in records),
-            "queue_default_definition": common_definition,
-            "observed_at": datetime.now().astimezone().isoformat(), "records": records,
-            "requests": [{"id": item["id"], "status": item.get("status"),
-                          "goal": str((item.get("request_data") or {}).get("goal") or item.get("text") or "")[:240]}
-                         for item in listed], "limited": False}
+    # The public CLI prints the HTTP envelope's result after a successful call.
+    envelope = {"ok": True, "result": listed} if "api_version" in listed else listed
+    result = company_queue_projection(envelope)
+    result["company_api"].update(source_cli=cli, operation="company-list")
+    return result
 
 
 def task_record(item, execution, default_definition=None):

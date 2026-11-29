@@ -1000,7 +1000,7 @@ mod queue_display_tests {
 
     #[test]
     fn company_contract_rendering_preserves_api_order_and_disables_actions() -> Result<()> {
-        let task = json!({"state":"observed","view":"company","read_only":true,"total":2,
+        let mut task = json!({"state":"observed","view":"company","read_only":true,"total":2,
             "company_api":{"api_version":"company-queue/v1","contract_ready":true,"api_ready":false},
             "records":[
                 {"id":20,"text":"상위 제목","business_status_label":"대기",
@@ -1017,6 +1017,13 @@ mod queue_display_tests {
         assert!(row.starts_with("\x1b[7m"));
         assert!(!selection_owned(&task, Some(4)));
         assert!(completed_selection(&task, Some(4)).is_none());
+        task["records"] = json!([]);
+        task["total"] = json!(0);
+        task["company_api"]["api_ready"] = json!(true);
+        let mut empty = vec![Vec::new(); 4];
+        task_list(&mut empty, 120, 4, &task, None)?;
+        assert!(String::from_utf8(empty[1].clone())?.contains("등록된 회사 큐 없음"));
+        assert!(!String::from_utf8(empty[0].clone())?.contains("API 준비중"));
         Ok(())
     }
 }
@@ -1040,7 +1047,9 @@ fn task_list(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, sele
         if task["limited"] == true { " · 최근12건" } else { "" });
     write!(output[0], "\x1b[1;36m{}\x1b[0m", plain(&title, columns))?;
     if task["state"] != "observed" || task["records"].as_array().is_none_or(Vec::is_empty) {
-        let empty = if task["state"] == "observed" { "진행 중·대기·완료 확인 대기 작업 없음 · 확인된 결과는 큐 이력에 보존" }
+        let empty = if task["state"] == "observed" && company {
+                "등록된 회사 큐 없음 · 원격 회사 이슈 수를 뜻하지 않음 · 기존 큐는 별도 보존"
+            } else if task["state"] == "observed" { "진행 중·대기·완료 확인 대기 작업 없음 · 확인된 결과는 큐 이력에 보존" }
             else { "연결/작업 기록 미확인 · t 상세에서 확인" };
         if height > 1 { write!(output[1], "{}", plain(empty, columns))?; }
         return Ok(());

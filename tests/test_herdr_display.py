@@ -232,7 +232,7 @@ class QueueDisplayTests(unittest.TestCase):
         self.execution["definition_version"] = 2
         self.assertFalse(hud.task_record(self.item, self.execution)["needs_review"])
 
-    def test_projection_hides_confirmed_and_reuses_definition(self):
+    def test_company_bridge_rejects_legacy_rows_without_mapping_them(self):
         context = (None, None, None, {"cwd": str(HERDR)}, None, "thread", 1, None, ["thread"])
         completed = {**self.execution, "completed_stages": ["plan", "verify"]}
         waiting = {"definition": self.definition, "execution": self.execution,
@@ -246,20 +246,15 @@ class QueueDisplayTests(unittest.TestCase):
             {**self.item, "id": 9, "status": "done", "completion_confirmed": True},
         ]
         def read(args, **kwargs):
-            return SimpleNamespace(stdout=json.dumps(rows if args[2] == "list" else self.definition))
+            return SimpleNamespace(stdout=json.dumps(rows))
         with patch.object(hud, "bound_parent", return_value=context), patch.object(hud, "recheck_parent"), \
                 patch.object(hud, "rpc", return_value={"process_info": {"foreground_processes": [
                     {"pid": 1, "cwd": str(HERDR)}]}}), patch.object(hud.os, "access", return_value=True), \
                 patch.object(hud.subprocess, "run", side_effect=read) as read_cli:
-            first = hud.current_task({"parent_pane": "fixture"})
-            second = hud.current_task({"parent_pane": "fixture",
-                                       "queue_default_definition": first["queue_default_definition"]})
-        self.assertEqual([row["id"] for row in second["records"]], [8, 83, 6])
-        self.assertEqual((second["records"][1]["state"], second["records"][1]["queue_status"]),
-                         ("외부 대기", "running"))
-        self.assertEqual(second["review_count"], 0)
-        self.assertEqual([call.args[0][2] for call in read_cli.call_args_list],
-                         ["list", "definition-default", "list"])
+            with self.assertRaisesRegex(ValueError, "legacy fallback disabled"):
+                hud.current_task({"parent_pane": "fixture"})
+        self.assertEqual(read_cli.call_count, 1)
+        self.assertEqual(read_cli.call_args.args[0][1:3], ["company-list", "--all"])
 
     def test_transient_queue_errors_recheck_parent_before_returning_binding(self):
         binding = ["thread", 1, "stamp"]
@@ -362,15 +357,18 @@ class CompanyQueueProjectionTests(unittest.TestCase):
 
     def test_current_bridge_only_consumes_an_explicit_envelope(self):
         context = {"state": "parent_unbound"}
-        with patch.object(hud, "bound_parent", return_value=context), \
-                patch.object(hud.os, "access", return_value=True), \
-                patch.object(hud.subprocess, "run", return_value=SimpleNamespace(
-                    stdout=json.dumps(self.envelope))) as read_cli:
-            result = hud.current_task({})
-        self.assertEqual(result["view"], "company")
-        self.assertEqual(read_cli.call_count, 1)
-        self.assertEqual(read_cli.call_args.args[0][1:4], ["queue", "list", "--all"])
-        self.assertFalse(result["company_api"]["api_ready"])
+        for payload in (self.envelope, self.envelope["result"]):
+            with self.subTest(cli_result_unwrapped="api_version" in payload), \
+                    patch.object(hud, "bound_parent", return_value=context), \
+                    patch.object(hud.os, "access", return_value=True), \
+                    patch.object(hud.subprocess, "run", return_value=SimpleNamespace(
+                        stdout=json.dumps(payload))) as read_cli:
+                result = hud.current_task({})
+            self.assertEqual(result["view"], "company")
+            self.assertEqual(read_cli.call_count, 1)
+            self.assertEqual(read_cli.call_args.args[0][1:3], ["company-list", "--all"])
+            self.assertTrue(read_cli.call_args.args[0][0].endswith("vibe-request-queue"))
+            self.assertFalse(result["company_api"]["api_ready"])
 
 
 class IdentityTests(unittest.TestCase):
