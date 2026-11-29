@@ -679,7 +679,7 @@ fn task_observation(scope: Option<&mut Value>, style: &Value) -> Value {
         Ok(serde_json::from_str(&raw)?)
     })();
     let mut result = result.unwrap_or_else(|_| json!({"state":"failed"}));
-    result["view"] = json!("queue");
+    if result["view"].is_null() { result["view"] = json!("queue"); }
     if !result["binding"].is_null() && scope["binding"].is_null() {
         scope["binding"] = result["binding"].clone();
     }
