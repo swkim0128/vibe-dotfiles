@@ -553,8 +553,7 @@ def current_task(scope):
     for item in listed:
         if not isinstance(item, dict) or type(item.get("id")) is not int:
             raise ValueError("queue record identity unavailable")
-    listed = [item for item in listed
-              if not (item.get("status") == "done" and item.get("completion_confirmed") is True)]
+    listed = [item for item in listed if item.get("status") != "done"]
     common_definition = scope.get("queue_default_definition")
     if not isinstance(common_definition, dict) or common_definition.get("definition_id") != "common-workflow":
         common_definition = None

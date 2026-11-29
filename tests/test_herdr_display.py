@@ -254,10 +254,10 @@ class QueueDisplayTests(unittest.TestCase):
             first = hud.current_task({"parent_pane": "fixture"})
             second = hud.current_task({"parent_pane": "fixture",
                                        "queue_default_definition": first["queue_default_definition"]})
-        self.assertEqual([row["id"] for row in second["records"]], [4, 8, 83, 6])
-        self.assertEqual((second["records"][2]["state"], second["records"][2]["queue_status"]),
+        self.assertEqual([row["id"] for row in second["records"]], [8, 83, 6])
+        self.assertEqual((second["records"][1]["state"], second["records"][1]["queue_status"]),
                          ("외부 대기", "running"))
-        self.assertEqual(second["review_count"], 1)
+        self.assertEqual(second["review_count"], 0)
         self.assertEqual([call.args[0][2] for call in read_cli.call_args_list],
                          ["list", "definition-default", "list"])
 
