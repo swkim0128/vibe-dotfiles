@@ -62,6 +62,7 @@ description = "TUI 재시작·닫기"
 switch_ascii_input_source_in_prefix = true
 
 [ui]
+window_title = "Vibe 오퍼레이션"
 confirm_close = true
 pane_borders = "always"
 pane_outer_borders = true
