@@ -503,6 +503,65 @@ def subagents(scope):
             "event_age": event_age, "data": data}
 
 
+COMPANY_QUEUE_API_VERSION = "company-queue/v1"
+
+
+def company_queue_projection(envelope):
+    """Project the versioned company contract without inferring legacy states."""
+    snapshot = envelope.get("result")
+    if (envelope.get("ok") is not True or not isinstance(snapshot, dict)
+            or snapshot.get("api_version") != COMPANY_QUEUE_API_VERSION
+            or snapshot.get("contract_ready") is not True or type(snapshot.get("api_ready")) is not bool
+            or snapshot.get("scope") != "company" or "ordering" not in snapshot
+            or not isinstance(snapshot.get("items"), list)):
+        raise ValueError("company queue contract version or scope unavailable")
+    labels = {"queued": "대기", "in_progress": "진행 중", "confirmation_wait": "확인 대기",
+              "condition_wait": "조건 대기", "on_hold": "보류", "done": "완료", "cancelled": "취소"}
+    records = []
+    for item in snapshot["items"]:
+        if not isinstance(item, dict) or type(item.get("id")) is not int or item.get("scope") != "company":
+            raise ValueError("company queue record identity unavailable")
+        status = item.get("business_status")
+        if status not in labels or item.get("business_status_label") != labels[status]:
+            raise ValueError("company business status contract unavailable")
+        if (not isinstance(item.get("title"), str) or not isinstance(item.get("received_at"), str)
+                or any(item.get(key) is not None and type(item[key]) is not bool
+                       for key in ("urgent", "important"))):
+            raise ValueError("company title, receipt or priority contract unavailable")
+        parent = item.get("parent_queue_id")
+        if parent is not None and (type(parent) is not int or not isinstance(item.get("parent_title"), str)):
+            raise ValueError("company parent contract unavailable")
+        progress = item.get("progress")
+        if (not isinstance(progress, dict)
+                or any(type(progress.get(key)) is not int or progress[key] < 0
+                       for key in ("numerator", "denominator"))
+                or type(progress.get("complete")) is not bool
+                or (progress["complete"] is False and progress.get("percent") is not None)
+                or (progress["denominator"] == 0 and progress.get("percent") is not None)
+                or (progress["denominator"] > 0 and progress["complete"] is True and
+                    (type(progress.get("percent")) not in (int, float) or not 0 <= progress["percent"] <= 100))):
+            raise ValueError("company child progress contract unavailable")
+        if status in ("done", "cancelled"):
+            continue
+        record = {key: item.get(key) for key in (
+            "id", "business_status", "business_status_label", "execution_status", "phase",
+            "urgent", "important", "received_at", "updated_at", "parent_queue_id", "parent_title",
+            "progress", "source", "version")}
+        record.update(text=item["title"], state=item["business_status_label"],
+                      queue_status=item.get("execution_status"), stage=item.get("phase"),
+                      needs_review=status == "confirmation_wait")
+        records.append(record)
+    # Ordering and child progress belong to the API, including unresolved policies.
+    return {"state": "observed", "view": "company", "read_only": True, "binding": None,
+            "reason": "회사 계약 조회 전용 · 상태 변경·실행·완료 확인 없음",
+            "company_api": {"api_version": COMPANY_QUEUE_API_VERSION, "contract_ready": True,
+                            "api_ready": snapshot["api_ready"], "synthetic": snapshot.get("synthetic") is True},
+            "ordering": snapshot["ordering"], "total": len(records), "records": records,
+            "queued_count": sum(row["business_status"] == "queued" for row in records),
+            "review_count": sum(row["needs_review"] for row in records),
+            "observed_at": datetime.now().astimezone().isoformat(), "limited": False}
+
+
 def current_task(scope):
     """Project the public queue snapshot without changing any request's owner."""
     context = bound_parent(scope)
@@ -548,6 +607,13 @@ def current_task(scope):
         scope["_phase"] = "queue_list"
         return {"state": "transient_failure", "binding": binding,
                 "error_type": type(error).__name__}
+    if isinstance(listed, dict):
+        if read_only:
+            if bound_parent(scope) != context:
+                raise ScopeError("TUI parent changed during public queue read")
+        else:
+            recheck_parent(scope, context)
+        return company_queue_projection(listed)
     if not isinstance(listed, list):
         raise ValueError("queue list contract unavailable")
     for item in listed:
@@ -591,6 +657,7 @@ def current_task(scope):
             "read_only": read_only,
             "reason": "부모 공식 대화 미연결 · 공개 큐 조회 전용" if read_only else None,
             "view": "queue", "total": len(listed),
+            "company_api": {"api_version": COMPANY_QUEUE_API_VERSION, "contract_ready": True, "api_ready": False},
             "queued_count": sum(record["queue_status"] == "queued" for record in records),
             "review_count": sum(record["needs_review"] for record in records),
             "queue_default_definition": common_definition,

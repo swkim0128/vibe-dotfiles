@@ -293,6 +293,86 @@ class QueueDisplayTests(unittest.TestCase):
                 hud.current_task({"parent_pane": "fixture"})
 
 
+class CompanyQueueProjectionTests(unittest.TestCase):
+    def setUp(self):
+        statuses = [(20, "queued", "대기"), (4, "in_progress", "진행 중"),
+                    (88, "condition_wait", "조건 대기"), (3, "confirmation_wait", "확인 대기"),
+                    (9, "on_hold", "보류"), (5, "done", "완료"), (6, "cancelled", "취소")]
+        items = [{"scope": "company", "id": ident, "title": f"제목 {ident}",
+                  "business_status": status, "business_status_label": label,
+                  "execution_status": "running", "phase": "plan", "urgent": None, "important": True,
+                  "received_at": "2026-11-29T09:00:00+09:00", "updated_at": "2026-11-29T10:00:00+09:00",
+                  "parent_queue_id": None, "parent_title": None,
+                  "progress": {"numerator": 0, "denominator": 0, "percent": None, "complete": True},
+                  "source": None, "version": f"cas-{ident}"} for ident, status, label in statuses]
+        items[0]["progress"] = {"numerator": 2, "denominator": 3, "percent": 66.7, "complete": True}
+        items[1].update(parent_queue_id=20, parent_title="상위 짧은 제목")
+        self.envelope = {"ok": True, "result": {"api_version": "company-queue/v1", "scope": "company",
+                                                "contract_ready": True, "api_ready": False,
+                                                "items": items, "ordering": "draft-api-order"}}
+
+    def test_api_order_hidden_states_and_raw_progress_are_preserved(self):
+        # SCN-COMPANY-01~03: API 순서/업무 상태/부모·진행률을 원본 변경 없이 투영한다.
+        before = json.dumps(self.envelope, sort_keys=True)
+        result = hud.company_queue_projection(self.envelope)
+        self.assertEqual([row["id"] for row in result["records"]], [20, 4, 88, 3, 9])
+        self.assertEqual([row["state"] for row in result["records"]],
+                         ["대기", "진행 중", "조건 대기", "확인 대기", "보류"])
+        self.assertEqual(result["records"][0]["progress"], {"numerator": 2, "denominator": 3, "percent": 66.7, "complete": True})
+        child = result["records"][1]
+        self.assertEqual((child["parent_queue_id"], child["parent_title"]), (20, "상위 짧은 제목"))
+        self.assertEqual(child["progress"], {"numerator": 0, "denominator": 0, "percent": None, "complete": True})
+        self.assertIsNone(child["urgent"])
+        self.assertEqual((child["queue_status"], child["business_status"]), ("running", "in_progress"))
+        self.assertEqual((result["queued_count"], result["review_count"]), (1, 1))
+        self.assertEqual(result["ordering"], "draft-api-order")
+        self.assertTrue(result["read_only"])
+        self.assertFalse(result["company_api"]["api_ready"])
+        self.assertEqual(json.dumps(self.envelope, sort_keys=True), before)
+
+    def test_unknown_version_and_unmapped_status_are_not_inferred(self):
+        cases = [("api_version", "future-version"), ("scope", "personal"), ("ordering", None),
+                 ("contract_ready", False), ("api_ready", "true")]
+        for key, value in cases:
+            with self.subTest(key=key):
+                invalid = json.loads(json.dumps(self.envelope))
+                if key == "ordering":
+                    del invalid["result"][key]
+                else:
+                    invalid["result"][key] = value
+                with self.assertRaises(ValueError):
+                    hud.company_queue_projection(invalid)
+        invalid = json.loads(json.dumps(self.envelope))
+        invalid["result"]["items"][0]["business_status"] = "failed"
+        before = json.dumps(invalid, sort_keys=True)
+        with self.assertRaises(ValueError):
+            hud.company_queue_projection(invalid)
+        self.assertEqual(json.dumps(invalid, sort_keys=True), before)
+
+    def test_incomplete_child_progress_remains_unknown_and_readiness_is_preserved(self):
+        snapshot = self.envelope["result"]
+        snapshot["api_ready"] = True
+        snapshot["items"][0]["progress"] = {"numerator": 1, "denominator": 2, "percent": None, "complete": False}
+        result = hud.company_queue_projection(self.envelope)
+        self.assertIsNone(result["records"][0]["progress"]["percent"])
+        self.assertEqual(result["records"][0]["progress"]["denominator"], 2)
+        self.assertTrue(result["company_api"]["contract_ready"])
+        self.assertTrue(result["company_api"]["api_ready"])
+        self.assertTrue(result["read_only"])
+
+    def test_current_bridge_only_consumes_an_explicit_envelope(self):
+        context = {"state": "parent_unbound"}
+        with patch.object(hud, "bound_parent", return_value=context), \
+                patch.object(hud.os, "access", return_value=True), \
+                patch.object(hud.subprocess, "run", return_value=SimpleNamespace(
+                    stdout=json.dumps(self.envelope))) as read_cli:
+            result = hud.current_task({})
+        self.assertEqual(result["view"], "company")
+        self.assertEqual(read_cli.call_count, 1)
+        self.assertEqual(read_cli.call_args.args[0][1:4], ["queue", "list", "--all"])
+        self.assertFalse(result["company_api"]["api_ready"])
+
+
 class IdentityTests(unittest.TestCase):
     def setUp(self):
         self.pane = {"pane_id": "w1:p2", "terminal_id": "terminal-a", "agent": "codex",

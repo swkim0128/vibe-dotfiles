@@ -892,6 +892,34 @@ fn queue_row(request: &str, classification: &str, goal: &str, width: usize) -> S
     format!("│ {} │ {} │ {} │", cell(request, request_width), cell(classification, 6), cell(goal, goal_width))
 }
 
+fn company_relation(record: &Value) -> String {
+    if let Some(parent) = record["parent_queue_id"].as_i64() {
+        return format!("하위 · 상위 #{parent} {}", plain(&string(record, "parent_title"), 20));
+    }
+    let progress = &record["progress"];
+    if progress["percent"].is_null() {
+        if progress["complete"] == false { "상위 · 하위 진행 — (연결 미완)".into() }
+            else { "상위 · 하위 진행 —".into() }
+    } else {
+        format!("상위 · 하위 진행 {}% ({}/{})", progress["percent"], progress["numerator"], progress["denominator"])
+    }
+}
+
+fn company_priority(record: &Value) -> &str {
+    match (record["urgent"].as_bool(), record["important"].as_bool()) {
+        (Some(true), Some(true)) => "긴급·중요",
+        (Some(false), Some(true)) => "비긴급·중요",
+        (Some(true), Some(false)) => "긴급·비중요",
+        (Some(false), Some(false)) => "비긴급·비중요",
+        _ => "우선순위 미정",
+    }
+}
+
+fn company_queue_row(record: &Value, width: usize) -> String {
+    plain(&format!("#{} {} · {} · {} · {}", record["id"], string(record, "business_status_label"),
+        company_relation(record), company_priority(record), string(record, "text")), width)
+}
+
 #[cfg(test)]
 mod queue_display_tests {
     use super::*;
@@ -948,12 +976,61 @@ mod queue_display_tests {
         assert!(completed_selection(&task, Some(7)).is_none());
         Ok(())
     }
+
+    #[test]
+    fn company_flat_rows_keep_status_parent_and_api_progress_within_width() {
+        let parent = json!({"id":20,"text":"상위 제목","business_status_label":"대기",
+            "urgent":null,"important":true,"parent_queue_id":null,
+            "progress":{"numerator":2,"denominator":3,"percent":66.7}});
+        assert_eq!(company_priority(&parent), "우선순위 미정");
+        assert_eq!(company_relation(&parent), "상위 · 하위 진행 66.7% (2/3)");
+        let empty = json!({"progress":{"numerator":0,"denominator":0,"percent":null}});
+        assert_eq!(company_relation(&empty), "상위 · 하위 진행 —");
+        let mut child = json!({"id":4,"text":"하위 제목","parent_queue_id":20,
+            "parent_title":"긴 상위 제목🙂".repeat(30),"urgent":true,"important":false});
+        for label in ["대기", "진행 중", "확인 대기", "조건 대기", "보류", "완료", "취소"] {
+            child["business_status_label"] = json!(label);
+            assert!(company_relation(&child).starts_with("하위 · 상위 #20 "));
+            assert!(company_queue_row(&child, 240).contains(label));
+            for width in [0, 1, 23, 24, 40, 80, 240] {
+                assert!(company_queue_row(&child, width).width() <= width);
+            }
+        }
+    }
+
+    #[test]
+    fn company_contract_rendering_preserves_api_order_and_disables_actions() -> Result<()> {
+        let task = json!({"state":"observed","view":"company","read_only":true,"total":2,
+            "company_api":{"api_version":"company-queue/v1","contract_ready":true,"api_ready":false},
+            "records":[
+                {"id":20,"text":"상위 제목","business_status_label":"대기",
+                    "progress":{"numerator":0,"denominator":0,"percent":null}},
+                {"id":4,"text":"하위 제목","business_status_label":"확인 대기",
+                    "parent_queue_id":20,"parent_title":"상위 제목"}
+            ]});
+        let mut output = vec![Vec::new(); 4];
+        task_list(&mut output, 120, 4, &task, Some(4))?;
+        assert!(String::from_utf8(output[0].clone())?.contains("API 준비중"));
+        assert!(String::from_utf8(output[2].clone())?.contains("#20 대기"));
+        let row = String::from_utf8(output[3].clone())?;
+        assert!(row.contains("#4 확인 대기") && row.contains("상위 #20 상위 제목"));
+        assert!(row.starts_with("\x1b[7m"));
+        assert!(!selection_owned(&task, Some(4)));
+        assert!(completed_selection(&task, Some(4)).is_none());
+        Ok(())
+    }
 }
 
 fn task_list(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, selected: Option<i64>) -> Result<()> {
     if height == 0 { return Ok(()); }
     let columns = usize::from(width);
-    let title = format!("전체 작업 큐{} · 확인 대기 {} · {}건(대기 {}) · 조회 {} · {} · 연결 {} · ↑↓/jk/ㅓㅏ 선택 / Enter 상세{}",
+    let company = task["view"] == "company";
+    let heading = if company && task["company_api"]["synthetic"] == true { "회사 업무 큐 · 합성 fixture" }
+        else if company && task["company_api"]["api_ready"] != true { "회사 업무 큐 · API 준비중" }
+        else if company { "회사 업무 큐" }
+        else if task["company_api"].is_object() { "전체 작업 큐 · 회사계약 미연결" }
+        else { "전체 작업 큐" };
+    let title = format!("{heading}{} · 확인 대기 {} · {}건(대기 {}) · 조회 {} · {} · 연결 {} · ↑↓/jk/ㅓㅏ 선택 / Enter 상세{}",
         if task["read_only"] == true { " · 조회 전용(부모 미연결)" }
             else if task["stale"] == true { " · 갱신 실패" } else { "" },
         task["review_count"].as_u64().unwrap_or(0), task["total"], task["queued_count"],
@@ -968,13 +1045,19 @@ fn task_list(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, sele
         if height > 1 { write!(output[1], "{}", plain(empty, columns))?; }
         return Ok(());
     }
-    if height > 1 { write!(output[1], "{}", queue_row("요청", "분류", "작업 목표", columns))?; }
+    if height > 1 {
+        let header = if company { plain("요청 · 업무 상태 · 상하위/하위 진행률 · 우선순위 · 제목", columns) }
+            else { queue_row("요청", "분류", "작업 목표", columns) };
+        write!(output[1], "{header}")?;
+    }
     let first = task_page(task, selected, height);
     for (index, record) in task["records"].as_array().into_iter().flatten().skip(first).take(usize::from(height.saturating_sub(2))).enumerate() {
         let output = &mut output[index + 2];
         if record["id"].as_i64() == selected { write!(output, "\x1b[7m")?; }
-        write!(output, "{}\x1b[0m", queue_row(&format!("#{} {}", record["id"], string(record, "text")),
-            classification_label(record), &string(record, "goal"), columns))?;
+        let row = if company { company_queue_row(record, columns) }
+            else { queue_row(&format!("#{} {}", record["id"], string(record, "text")),
+                classification_label(record), &string(record, "goal"), columns) };
+        write!(output, "{row}\x1b[0m")?;
     }
     Ok(())
 }
@@ -999,7 +1082,8 @@ fn selection_owned(task: &Value, selected: Option<i64>) -> bool {
 }
 
 fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, offset: &mut usize, selected: Option<i64>) -> Result<()> {
-    let expanded = task["expanded"] == true || task["state"] != "observed";
+    let company = task["view"] == "company";
+    let expanded = company || task["expanded"] == true || task["state"] != "observed";
     let mut lines = Vec::new();
     let mut connection_lines = vec![format!("스레드: {}", string(task, "thread")),
         format!("관측: {} · 확인 {} · {} {}", string(task, "state"), string(task, "observed_at"), string(task, "phase"), string(task, "error_type")),
@@ -1014,6 +1098,17 @@ fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, o
             home().join(".config/herdr/vibe-herdr").display()));
     }
     for record in task["records"].as_array().into_iter().flatten().filter(|record| record["id"].as_i64() == selected) {
+        if company {
+            lines.extend([format!("요청 #{}: {}", record["id"], string(record, "text")),
+                format!("업무 상태: {} · {}", string(record, "business_status_label"), company_priority(record)),
+                company_relation(record),
+                format!("실행 상태: {} · 작업 단계: {}", string(record, "execution_status"), string(record, "phase")),
+                format!("접수: {} · 수정: {}", string(record, "received_at"), string(record, "updated_at")),
+                format!("계약: {} · API 준비: {} · CAS: {}", task["company_api"]["api_version"],
+                    task["company_api"]["api_ready"], record["version"]),
+                "API 순서·진행률 원값 유지 · 조회 전용 · 실행·완료 확인 불가".into()]);
+            continue;
+        }
         lines.extend([format!("요청 #{}: {}", record["id"], string(record, "text")),
             format!("분류: {} · 작업 목표: {}", classification_label(record), string(record, "goal")),
             format!("요청 배정: {} / {}", record["owner_tool"].as_str().unwrap_or("미배정"), record["owner_thread"].as_str().unwrap_or("미배정")),
