@@ -486,6 +486,8 @@ pub(super) fn entry(args: &[String]) -> Result<()> {
         }
         _ => return Err("사용법: vibe-herdr bar ensure --current|--tab <ID> [--parent-current|--parent-pane <ID> [--api-url <URL>]] [--relaunch]".into()),
     };
+    let view = super::load_view()?;
+    let config = super::load_bar(&view)?;
     let socket = PathBuf::from(env::var("HERDR_SOCKET_PATH")?);
     let lock = OpenOptions::new()
         .create(true)
@@ -495,7 +497,6 @@ pub(super) fn entry(args: &[String]) -> Result<()> {
         .open(socket.with_extension("vibe-bar.lock"))?;
     lock.try_lock_exclusive()
         .map_err(|_| "다른 상태 배치 명령이 실행 중입니다. 잠시 후 다시 실행하세요")?;
-    let config: Value = serde_json::from_str(include_str!("../bar.json"))?;
     let outcome = ensure(&tab,&config,scope.as_ref(),replace).and_then(|result| {
         if parent_current && !replace && result["status"] == "scope_requires_relaunch" {
             if let (Some((parent, url)), Some(bar)) = (scope.as_ref(), result["pane_id"].as_str()) {

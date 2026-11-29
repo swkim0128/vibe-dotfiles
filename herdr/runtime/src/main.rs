@@ -88,6 +88,79 @@ fn string(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or("").to_owned()
 }
 
+fn display_config(path: &Path, embedded: &str) -> Result<Value> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!("vibe-herdr: {} 없음 · 내장 호환 설정 사용", path.display());
+            embedded.to_owned()
+        }
+        Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+    };
+    let config: Value = serde_json::from_str(&raw).map_err(|error| format!("{}: {error}", path.display()))?;
+    if !config.is_object() { return Err(format!("{}: 설정은 JSON 객체여야 합니다", path.display()).into()); }
+    Ok(config)
+}
+
+fn validate_view(config: &Value) -> Result<()> {
+    let queue = &config["queue"];
+    if queue["heading"].as_str().is_none_or(str::is_empty)
+        || !queue["max_rows"].as_u64().is_some_and(|rows| (1..=6).contains(&rows)) {
+        return Err("view.json: queue heading/max_rows(1..6)를 확인하세요".into());
+    }
+    for (key, minimum, maximum) in [("title_max",8,120),("state",4,20),("importance",2,16),("parent",8,80)] {
+        if !queue["columns"][key].as_u64().is_some_and(|size| (minimum..=maximum).contains(&size)) {
+            return Err(format!("view.json: queue.columns.{key} 범위 {minimum}..{maximum}").into());
+        }
+    }
+    if !queue["columns"]["labels"].as_array().is_some_and(|labels| labels.len() == 5 && labels.iter().all(Value::is_string)) {
+        return Err("view.json: columns.labels는 5개 문자열이어야 합니다".into());
+    }
+    for key in ["heading","selected","current","completed","pending","failed","neutral","detail"] {
+        let color = queue["colors"][key].as_str().ok_or("view.json: 색상은 SGR 문자열이어야 합니다")?;
+        if color.is_empty() || !color.split(';').all(|part| part.parse::<u8>().is_ok_and(|code| code <= 107)) {
+            return Err(format!("view.json: queue.colors.{key}는 0..107 SGR 코드만 지원합니다").into());
+        }
+    }
+    let sections = queue["detail_sections"].as_array().ok_or("view.json: detail_sections 배열이 필요합니다")?;
+    let allowed = ["identity","workflow","current_stage","user_report","connection"];
+    if sections.len() != allowed.len() || allowed.iter().any(|name| sections.iter().filter(|item| item.as_str() == Some(name)).count() != 1) {
+        return Err("view.json: detail_sections는 기존 5개 section을 한 번씩 포함해야 합니다".into());
+    }
+    if !queue["stage_labels"].as_object().is_some_and(|labels| labels.values().all(Value::is_string)) {
+        return Err("view.json: stage_labels는 문자열 매핑이어야 합니다".into());
+    }
+    Ok(())
+}
+
+fn load_view() -> Result<Value> {
+    let mut config = display_config(&home().join(".config/herdr/view.json"), include_str!("../view.json"))?;
+    if config["queue"].is_null() {
+        eprintln!("vibe-herdr: 구형 view.json · 내장 queue 표현 설정 사용");
+        config["queue"] = serde_json::from_str::<Value>(include_str!("../view.json"))?["queue"].clone();
+    }
+    validate_view(&config)?;
+    Ok(config)
+}
+
+fn load_bar(view: &Value) -> Result<Value> {
+    let mut config = display_config(&home().join(".config/herdr/bar.json"), include_str!("../bar.json"))?;
+    if config["placement"] != "split" || config["direction"] != "down"
+        || config["plugin_id"].as_str().is_none_or(str::is_empty)
+        || config["entrypoint"].as_str().is_none_or(str::is_empty)
+        || !config["pane_border_rows"].as_u64().is_some_and(|rows| rows <= 4)
+        || !config["minimum_work_rows"].as_u64().is_some_and(|rows| rows > 0)
+        || !config["ratio_limits"]["min"].as_f64().is_some_and(|ratio| ratio > 0.0 && ratio < 1.0)
+        || !config["ratio_limits"]["max"].as_f64().is_some_and(|ratio| ratio > config["ratio_limits"]["min"].as_f64().unwrap_or(1.0) && ratio < 1.0) {
+        return Err("bar.json: 기존 split/down 배치·높이·비율 설정을 확인하세요".into());
+    }
+    config["target_content_rows"] = json!(view["queue"]["max_rows"].as_u64().ok_or("view max_rows 없음")? + 4);
+    Ok(config)
+}
+
+#[cfg(test)]
+fn test_view() -> Value { serde_json::from_str(include_str!("../view.json")).unwrap() }
+
 fn plain(value: &str, width: usize) -> String {
     let re = Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|#\[[^]]*\]|\p{C}").unwrap();
     let clean = re.replace_all(value, "");
@@ -835,7 +908,7 @@ fn stage_diagram(record: &Value, compact: bool) -> String {
     }
     let diagram = record["stages"].as_array().into_iter().flatten().map(|stage| {
         let id = string(stage, "id");
-        let label = stage_label(&id);
+        let label = record["display_stage_labels"][&id].as_str().unwrap_or_else(|| stage_label(&id));
         let (mark, state) = match stage["state"].as_str() {
             Some("completed") => ("✓", "완료"), Some("current") => ("●", "진행"),
             Some("recorded") => ("◇", "현재 단계"),
@@ -867,7 +940,7 @@ fn list_stage_diagram(record: &Value, width: usize) -> String {
         Some("not_applicable") => "—",
         _ => "?",
     };
-    format!("[{state} {}] · {diagram}", stage_label(stage))
+    format!("[{state} {}] · {diagram}", record["display_stage_labels"][stage].as_str().unwrap_or_else(|| stage_label(stage)))
 }
 
 fn task_page(task: &Value, selected: Option<i64>, body_height: u16) -> usize {
@@ -913,69 +986,55 @@ fn company_priority(record: &Value) -> &str {
     record["importance_label"].as_str().unwrap_or("")
 }
 
-fn company_queue_row(record: &Value, width: usize) -> String {
-    let title = format!("#{} {}", record["id"], string(record, "text"));
-    let state = string(record, "business_status_label");
-    let importance = company_priority(record);
-    if width < 32 { return plain(&format!("{title} · {state} · {importance}"), width); }
-    let title_width = width - 25;
+fn company_table_row(cells: [&str; 5], width: usize, template: &Value) -> String {
     let cell = |value: &str, size: usize| {
         let text = plain(value, size);
         format!("{text}{}", " ".repeat(size.saturating_sub(text.width())))
     };
-    format!("│ {} │ {} │ {} │", cell(&title, title_width), cell(&state, 9), cell(importance, 6))
+    let state = template["columns"]["state"].as_u64().unwrap_or(9) as usize;
+    let importance = template["columns"]["importance"].as_u64().unwrap_or(6) as usize;
+    let parent = template["columns"]["parent"].as_u64().unwrap_or(24) as usize;
+    let fixed = state + importance + parent + 16;
+    if width < fixed + 25 {
+        let title_width = width.saturating_sub(state + 10) / 2;
+        let flow_width = width.saturating_sub(state + 10 + title_width);
+        return plain(&format!("│ {} │ {} │ {} │", cell(cells[0], title_width), cell(cells[1], state), cell(cells[4], flow_width)), width);
+    }
+    let title_width = ((width - fixed) / 2).min(template["columns"]["title_max"].as_u64().unwrap_or(42) as usize);
+    let flow_width = width - fixed - title_width;
+    format!("│ {} │ {} │ {} │ {} │ {} │", cell(cells[0], title_width), cell(cells[1], state), cell(cells[2], importance), cell(cells[3], parent), cell(cells[4], flow_width))
 }
 
-fn company_queue_rows(record: &Value, width: usize) -> Vec<String> {
-    if width < 2 { return vec![company_queue_row(record, width)]; }
-    let mut rows = vec![company_queue_row(record, width)];
-    let mut row = String::new();
-    let mut used = 0;
-    for (index, stage) in record["workflow_flow"].as_array().into_iter().flatten().enumerate() {
-        let label = plain(&string(stage, "label"), usize::MAX);
-        let (text, color) = match stage["state"].as_str() {
-            Some("current") => (format!("[▶ {label}]"), "1;36"),
-            Some("done") => (format!("[완료 {label}]"), "32"),
-            Some("failed") => (format!("[실패 {label}]"), "31"),
-            _ => (label, "0"),
+fn company_queue_row(record: &Value, width: usize, template: &Value) -> String {
+    let title = format!("#{} {}", record["id"], string(record, "text"));
+    let state = string(record, "business_status_label");
+    let parent = record["parent_queue_id"].as_i64().map(|id| format!("#{id} {}", string(record, "parent_title"))).unwrap_or_else(|| "—".into());
+    let fixed = ["state","importance","parent"].iter().map(|key| template["columns"][key].as_u64().unwrap_or(0) as usize).sum::<usize>() + 16;
+    let flow_width = if width >= fixed + 25 { width - fixed - ((width - fixed) / 2).min(template["columns"]["title_max"].as_u64().unwrap_or(42) as usize) } else { width };
+    let current = record["business_current_stage"]["id"].as_str()
+        .or_else(|| record["workflow_flow"].as_array()?.iter().find(|stage| stage["state"] == "current")?["id"].as_str());
+    let diagram = json!({"stage_definition":"observed", "stage":current, "stages":record["workflow_flow"], "display_stage_labels":template["stage_labels"]});
+    let flow = list_stage_diagram(&diagram, flow_width);
+    company_table_row([&title, &state, company_priority(record), &parent, &flow], width, template)
+}
+
+fn colored_stage_cells(row: &str, template: &Value) -> String {
+    Regex::new(r"\[([✓●▶◇Ⅱ!—○?]) [^\]]*\]").unwrap().replace_all(row, |capture: &regex::Captures<'_>| {
+        let key = match &capture[1] {
+            "✓" => "completed", "●" | "▶" => "current", "◇" | "Ⅱ" => "pending", "!" => "failed", _ => "neutral",
         };
-        let text = format!("{}{text}", if index == 0 { "" } else { " → " });
-        row.push_str(&format!("\x1b[{color}m"));
-        for character in text.chars() {
-            let size = character.width().unwrap_or(0);
-            if used + size > width && used > 0 {
-                row.push_str("\x1b[0m"); rows.push(row); row = format!("\x1b[{color}m"); used = 0;
-            }
-            row.push(character); used += size;
-        }
-        row.push_str("\x1b[0m");
-    }
-    if used > 0 { rows.push(row); }
-    let current = &record["business_current_stage"];
-    let metadata = format!("{}{}", company_relation(record),
-        if current["id"].is_null() { format!(" · {}", string(current, "label")) } else { String::new() });
-    let mut row = String::new(); let mut used = 0;
-    for character in plain(&metadata, usize::MAX).chars() {
-        let size = character.width().unwrap_or(0);
-        if used + size > width && used > 0 { rows.push(row); row = String::new(); used = 0; }
-        row.push(character); used += size;
-    }
-    if !row.is_empty() { rows.push(row); }
-    rows
+        let color = template["colors"][key].as_str().unwrap_or("0");
+        format!("\x1b[{color}m{}\x1b[39;22m", &capture[0])
+    }).into_owned()
 }
 
-fn company_queue_page(task: &Value, width: usize, height: usize, selected: Option<i64>, offset: usize) -> Vec<(i64, String)> {
+fn company_queue_page(task: &Value, width: usize, height: usize, selected: Option<i64>, template: &Value) -> Vec<(i64, String)> {
     let records = task["records"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let first = records.iter().position(|record| record["id"].as_i64() == selected).unwrap_or(0);
-    let mut rows = Vec::new();
-    for record in records.iter().skip(first) {
-        let block = company_queue_rows(record, width);
-        let skip = if rows.is_empty() { offset.min(block.len().saturating_sub(height)) } else { 0 };
-        rows.extend(block.into_iter().skip(skip).map(|line| (record["id"].as_i64().unwrap_or(0), line)));
-        if rows.len() >= height { break; }
-    }
-    rows.truncate(height);
-    rows
+    let limit = height.min(template["max_rows"].as_u64().unwrap_or(6) as usize);
+    if limit == 0 { return Vec::new(); }
+    let position = records.iter().position(|record| record["id"].as_i64() == selected).unwrap_or(0);
+    let first = position / limit * limit;
+    records.iter().skip(first).take(limit).map(|record| (record["id"].as_i64().unwrap_or(0), company_queue_row(record, width, template))).collect()
 }
 
 #[cfg(test)]
@@ -983,42 +1042,77 @@ mod queue_display_tests {
     use super::*;
 
     #[test]
-    fn company_flow_wraps_every_stage_and_visual_pages_reach_the_entire_block() {
-        let labels = ["접수", "요구정의", "계획", "검증 설계", "구현", "로컬 검증", "배포 준비", "배포", "사용자 검토", "완료 확인"];
-        let flow = labels.iter().enumerate().map(|(index, label)| json!({"id":index.to_string(),"label":label,
-            "state":if index == 8 {"current"} else {"neutral"}})).collect::<Vec<_>>();
-        let mut record = json!({"id":4,"text":"아주 긴 한글 제목🙂".repeat(50),"business_status_label":"진행 중",
-            "importance_label":"중요","parent_queue_id":3,"parent_title":"직접 부모 제목",
-            "business_current_stage":{"id":"8"},"workflow_flow":flow});
-        for width in [24, 40, 80, 169] {
-            let rows = company_queue_rows(&record, width);
-            assert!(rows.iter().all(|line| plain(line, usize::MAX).width() <= width));
-            let full = rows.iter().map(|row| plain(row, usize::MAX)).collect::<Vec<_>>().join("");
-            for label in labels { assert!(full.contains(label), "width {width} lost {label}"); }
-            assert!(full.contains("[▶ 사용자 검토]") && full.contains("상위 #3 직접 부모 제목"));
-            assert!(!full.contains("우선순위 미정"));
-            let task = json!({"records":[record.clone()]});
-            let mut reached = String::new();
-            for offset in (0..rows.len()).step_by(2) {
-                let page = company_queue_page(&task, width, 2, Some(4), offset);
-                assert!(page.len() <= 2 && page.iter().all(|(id, _)| *id == 4));
-                reached.push_str(&page.iter().map(|(_, row)| plain(row, usize::MAX)).collect::<Vec<_>>().join(""));
-            }
-            for label in labels { assert!(reached.contains(label), "viewport lost {label}"); }
-            if width >= 32 {
-                let title = plain(&rows[0], usize::MAX);
-                let cells = title.split('│').collect::<Vec<_>>();
-                assert_eq!(cells[2].width(), 11);
-                assert_eq!(cells[3].width(), 8);
-            }
+    fn runtime_template_files_reload_and_reject_invalid_config_without_mutating_data() -> Result<()> {
+        let path = env::temp_dir().join(format!("vibe-view-template-{}-{}.json", std::process::id(), now().to_bits()));
+        let mut style = test_view();
+        fs::write(&path, style.to_string())?;
+        let first = display_config(&path, include_str!("../view.json"))?;
+        validate_view(&first)?;
+        style["queue"]["heading"] = json!("다시 읽은 제목");
+        style["queue"]["columns"]["title_max"] = json!(30);
+        style["queue"]["colors"]["current"] = json!("35");
+        style["queue"]["colors"]["detail"] = json!("36");
+        style["queue"]["detail_sections"] = json!(["workflow","identity","current_stage","user_report","connection"]);
+        fs::write(&path, style.to_string())?;
+        let loaded = display_config(&path, include_str!("../view.json"))?;
+        validate_view(&loaded)?;
+        assert_eq!(loaded["queue"]["heading"], "다시 읽은 제목");
+        assert_eq!(first["queue"]["heading"], "회사 업무 큐");
+        let record = json!({"id":4,"text":"긴 한글 제목".repeat(30),"business_status_label":"진행 중",
+            "parent_queue_id":1,"parent_title":"직접 부모","workflow_flow":[{"id":"request_review","label":"사용자 검토","state":"current"}],
+            "business_workflow":{"definition_id":"common-workflow","version":3},"business_current_stage":{"id":"request_review","label":"사용자 검토"}});
+        let task = json!({"state":"observed","view":"company","company_api":{"api_ready":true},"records":[record.clone()],"total":1});
+        let before = task.clone();
+        let row = company_queue_row(&record, 169, &loaded["queue"]);
+        assert_eq!(row.split('│').nth(1).unwrap().width(), 32);
+        assert_eq!(row.width(), 169);
+        assert!(colored_stage_cells(&row, &loaded["queue"]).contains(&format!("\x1b[35m[● {}]", loaded["queue"]["stage_labels"]["request_review"].as_str().unwrap())));
+        let mut detail = vec![Vec::new(); 30];
+        task_overlay(&mut detail, 169, 30, &task, &mut 0, Some(4), &loaded)?;
+        assert!(String::from_utf8(detail[0].clone())?.starts_with("\x1b[36m업무 정의:"));
+        assert_eq!(task, before);
+        fs::write(&path, "{invalid")?;
+        assert!(display_config(&path, include_str!("../view.json")).is_err());
+        fs::remove_file(&path)?;
+        assert_eq!(display_config(&path, include_str!("../view.json"))?, test_view());
+        for (field, value) in [("max_rows",json!(7)),("detail_sections",json!(["unknown"]))] {
+            let mut invalid = test_view(); invalid["queue"][field] = value;
+            assert!(validate_view(&invalid).is_err());
         }
-        record["workflow_flow"][8]["state"] = json!("neutral");
-        assert!(!company_queue_rows(&record, 169).join("").contains('▶'));
-        // These normalized display outcomes are renderer inputs, not inferred API support.
-        record["workflow_flow"][0]["state"] = json!("done");
-        record["workflow_flow"][1]["state"] = json!("failed");
-        let explicit = company_queue_rows(&record, 169).join("");
-        assert!(explicit.contains("[완료 접수]") && explicit.contains("[실패 요구정의]"));
+        let mut invalid = test_view(); invalid["queue"]["colors"]["current"] = json!("\u{1b}[31m");
+        assert!(validate_view(&invalid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn company_compact_six_rows_and_overflow_page_preserve_cjk_status_parent_and_current() -> Result<()> {
+        let records = (1..=7).map(|id| json!({"id":id,"text":format!("한글 업무 {id}"),"business_status_label":"진행 중",
+            "parent_queue_id":3,"parent_title":"직접 부모 제목","importance_label":"중요",
+            "workflow_flow":[{"id":"intake","label":"접수","state":"neutral"},
+                {"id":"request_review","label":"사용자 검토","state":"current"}]})).collect::<Vec<_>>();
+        let task = json!({"state":"observed","view":"company","company_api":{"api_ready":true},"records":records,"total":7});
+        let mut output = vec![Vec::new(); 8];
+        task_list(&mut output, 169, 8, &task, Some(6), &test_view())?;
+        for index in 0..6 {
+            let row = String::from_utf8(output[index + 2].clone())?;
+            assert!(row.contains(&format!("#{} 한글 업무 {}", index + 1, index + 1)));
+            assert!(row.contains("진행 중") && row.contains("#3 직접 부모 제목") && row.contains(&format!("[● {}]", test_view()["queue"]["stage_labels"]["request_review"].as_str().unwrap())));
+            assert_eq!(plain(&row, usize::MAX).width(), 169);
+            let header = company_table_row(["요청번호·제목", "업무 상태", "중요도", "직접 부모", "단계 흐름"], 169, &test_view()["queue"]);
+            let borders = |text: &str| text.match_indices('│').map(|(index, _)| text[..index].width()).collect::<Vec<_>>();
+            assert_eq!(borders(&plain(&row, usize::MAX)), borders(&header));
+            assert!(colored_stage_cells(&row, &test_view()["queue"]).contains(&format!("\x1b[1;36m[● {}]", test_view()["queue"]["stage_labels"]["request_review"].as_str().unwrap())));
+        }
+        let next = company_queue_page(&task, 169, 6, Some(7), &test_view()["queue"]);
+        assert_eq!(next.len(), 1); assert_eq!(next[0].0, 7);
+        let mut long = task["records"][0].clone(); long["text"] = json!("아주 긴 한글 제목🙂".repeat(50));
+        for width in [24, 40, 80, 120, 169] {
+            let row = company_queue_row(&long, width, &test_view()["queue"]);
+            assert!(!row.contains('\n') && row.width() <= width);
+            if width >= 80 { assert!(row.contains("진행 중") && row.contains("#3") && row.contains('●')); }
+        }
+        assert_eq!(test_view()["queue"]["max_rows"].as_u64().unwrap() + 4, 2 + 6 + 2);
+        Ok(())
     }
 
     #[test]
@@ -1034,7 +1128,7 @@ mod queue_display_tests {
         assert_eq!(snapshot, company);
         for (record, (id, title)) in snapshot["records"].as_array().unwrap().iter().zip(titles) {
             assert_eq!((record["id"].as_i64().unwrap(), record["text"].as_str().unwrap()), (id, title));
-            assert!(company_queue_row(record, 240).contains(title));
+            assert!(company_queue_row(record, 240, &test_view()["queue"]).contains(&format!("#{id}")));
         }
         assert_eq!(queue_display_snapshot(r#"{"state":"observed","records":[]}"#),
             json!({"state":"observed","view":"queue","records":[]}));
@@ -1082,7 +1176,7 @@ mod queue_display_tests {
             {"id":5,"text":"셋째 요청","goal":"이전 API"}
         ]});
         let mut output = vec![Vec::new(); 4];
-        task_list(&mut output, 80, 4, &task, Some(7))?;
+        task_list(&mut output, 80, 4, &task, Some(7), &test_view())?;
         let header = String::from_utf8(output[1].clone())?;
         assert!(header.contains("요청") && header.contains("분류") && header.contains("작업 목표"));
         let first = String::from_utf8(output[2].clone())?;
@@ -1111,17 +1205,17 @@ mod queue_display_tests {
         for label in ["대기", "진행 중", "확인 대기", "조건 대기", "보류", "완료", "취소"] {
             child["business_status_label"] = json!(label);
             assert!(company_relation(&child).starts_with("하위 · 상위 #20 "));
-            assert!(company_queue_row(&child, 240).contains(label));
+            assert!(company_queue_row(&child, 240, &test_view()["queue"]).contains(label));
             for width in [0, 1, 23, 24, 40, 80, 240] {
-                assert!(company_queue_row(&child, width).width() <= width);
+                assert!(company_queue_row(&child, width, &test_view()["queue"]).width() <= width);
             }
         }
         child["text"] = json!("긴 작업 제목 ".repeat(100));
         for width in [40, 80, 120] {
-            let row = company_queue_row(&child, width);
+            let row = company_queue_row(&child, width, &test_view()["queue"]);
             assert!(row.width() <= width && row.contains("취소"));
             assert!(row.find("#4").unwrap() < row.find("취소").unwrap());
-            assert!(company_queue_rows(&child, width).join("\n").contains("상위 #20"));
+            if width >= 80 { assert!(company_queue_row(&child, width, &test_view()["queue"]).contains("#20")); }
         }
     }
 
@@ -1136,18 +1230,19 @@ mod queue_display_tests {
                     "parent_queue_id":20,"parent_title":"상위 제목"}
             ]});
         let mut output = vec![Vec::new(); 4];
-        task_list(&mut output, 120, 4, &task, Some(4))?;
+        task_list(&mut output, 120, 4, &task, Some(4), &test_view())?;
         assert!(String::from_utf8(output[0].clone())?.contains("API 준비중"));
         let header = String::from_utf8(output[0].clone())?;
         assert!(!header.contains("부모 미연결") && !header.contains("서브") && !header.contains("연결 미확인"));
-        let row = String::from_utf8(output[2].clone())?;
+        assert!(String::from_utf8(output[2].clone())?.contains("#20 상위 제목"));
+        let row = String::from_utf8(output[3].clone())?;
         assert!(row.contains("#4 하위 제목") && row.contains("확인 대기"));
-        assert!(String::from_utf8(output[3].clone())?.contains("상위 #20 상위 제목"));
+        assert!(row.contains("#20"));
         assert!(row.starts_with("\x1b[7m"));
         assert!(!selection_owned(&task, Some(4)));
         assert!(completed_selection(&task, Some(4)).is_none());
         let mut detail = vec![Vec::new(); 20];
-        task_overlay(&mut detail, 160, 20, &task, &mut 0, Some(4))?;
+        task_overlay(&mut detail, 160, 20, &task, &mut 0, Some(4), &test_view())?;
         let detail = detail.into_iter().map(String::from_utf8).collect::<std::result::Result<Vec<_>, _>>()?.join("\n");
         assert!(detail.contains("상위 #20 상위 제목"));
         assert!(!detail.contains("스레드:") && !detail.contains("부모 미연결") && !detail.contains("서브 실행 관측"));
@@ -1158,7 +1253,7 @@ mod queue_display_tests {
         task["records"][1]["business_status_label"] = json!("진행 중");
         task["records"][1]["parent_link"] = json!({"kind":"user_confirmed_pending", "remote_parent_asserted":false});
         let mut detail = vec![Vec::new(); 30];
-        task_overlay(&mut detail, 160, 30, &task, &mut 0, Some(4))?;
+        task_overlay(&mut detail, 160, 30, &task, &mut 0, Some(4), &test_view())?;
         let detail = detail.into_iter().map(String::from_utf8).collect::<std::result::Result<Vec<_>, _>>()?.join("\n");
         for expected in ["현재 설명: 구현 진행 설명", "다음 행동: 관련 검증",
             "사용자 보고 진행(API 집계와 별개): 사용자 원문 진행", "업무 상태: 진행 중", "실행 상태: queued", "상위 #20 상위 제목"] {
@@ -1173,7 +1268,7 @@ mod queue_display_tests {
         task["records"][1]["business_current_stage"] = json!({"id":"request_review","label":"사용자 검토",
             "state":"user_review","reason":"사용자 제공 근거","completion_claim":false});
         let mut detail = vec![Vec::new(); 40];
-        task_overlay(&mut detail, 160, 40, &task, &mut 0, Some(4))?;
+        task_overlay(&mut detail, 160, 40, &task, &mut 0, Some(4), &test_view())?;
         let detail = detail.into_iter().map(String::from_utf8).collect::<std::result::Result<Vec<_>, _>>()?.join("\n");
         assert!(detail.contains("업무 정의: common-workflow v3 · [▶ 사용자 검토]"));
         assert!(detail.contains("업무 현재 단계: 사용자 검토") && detail.contains("단계 근거: 사용자 제공 근거"));
@@ -1181,7 +1276,7 @@ mod queue_display_tests {
         task["records"][1]["business_current_stage"] = Value::Null;
         task["records"][1]["workflow_flow"][0]["state"] = json!("neutral");
         let mut detail = vec![Vec::new(); 40];
-        task_overlay(&mut detail, 160, 40, &task, &mut 0, Some(4))?;
+        task_overlay(&mut detail, 160, 40, &task, &mut 0, Some(4), &test_view())?;
         let detail = detail.into_iter().map(String::from_utf8).collect::<std::result::Result<Vec<_>, _>>()?.join("\n");
         assert!(detail.contains("업무 정의: common-workflow v3 · 사용자 검토"));
         assert!(detail.contains("업무 현재 단계: API 미제공") && !detail.contains("단계 미정의"));
@@ -1189,27 +1284,27 @@ mod queue_display_tests {
         task["total"] = json!(0);
         task["company_api"]["api_ready"] = json!(true);
         let mut empty = vec![Vec::new(); 4];
-        task_list(&mut empty, 120, 4, &task, None)?;
+        task_list(&mut empty, 120, 4, &task, None, &test_view())?;
         assert!(String::from_utf8(empty[1].clone())?.contains("등록된 회사 큐 없음"));
         assert!(!String::from_utf8(empty[0].clone())?.contains("API 준비중"));
         Ok(())
     }
 }
 
-fn task_list(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, selected: Option<i64>) -> Result<()> {
+fn task_list(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, selected: Option<i64>, style: &Value) -> Result<()> {
     if height == 0 { return Ok(()); }
     let columns = usize::from(width);
     let company = task["view"] == "company";
     let heading = if company && task["company_api"]["synthetic"] == true { "회사 업무 큐 · 합성 fixture" }
         else if company && task["company_api"]["api_ready"] != true { "회사 업무 큐 · API 준비중" }
-        else if company { "회사 업무 큐" }
+        else if company { style["queue"]["heading"].as_str().unwrap_or("회사 업무 큐") }
         else if task["company_api"].is_object() { "전체 작업 큐 · 회사계약 미연결" }
         else { "전체 작업 큐" };
     let title = if company {
         format!("{heading}{} · {}건(대기 {}) · 확인 대기 {} · 조회 {} · ↑↓/jk/ㅓㅏ 선택 / Enter 상세",
             if task["stale"] == true { " · 갱신 실패" } else { "" },
             task["total"], task["queued_count"], task["review_count"].as_u64().unwrap_or(0),
-            task["observed_at"].as_str().and_then(|at| at.get(11..19)).unwrap_or("미확인")) + " · PgUp/PgDn 흐름"
+            task["observed_at"].as_str().and_then(|at| at.get(11..19)).unwrap_or("미확인"))
     } else { format!("{heading}{} · 확인 대기 {} · {}건(대기 {}) · 조회 {} · {} · 연결 {} · ↑↓/jk/ㅓㅏ 선택 / Enter 상세{}",
         if task["read_only"] == true { " · 조회 전용(부모 미연결)" }
             else if task["stale"] == true { " · 갱신 실패" } else { "" },
@@ -1218,7 +1313,8 @@ fn task_list(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, sele
         string(task, "subagent_summary"),
         task["thread"].as_str().unwrap_or("미확인").chars().take(8).collect::<String>(),
         if task["limited"] == true { " · 최근12건" } else { "" }) };
-    write!(output[0], "\x1b[1;36m{}\x1b[0m", plain(&title, columns))?;
+    let heading_color = style["queue"]["colors"]["heading"].as_str().unwrap_or("1;36");
+    write!(output[0], "\x1b[{heading_color}m{}\x1b[0m", plain(&title, columns))?;
     if task["state"] != "observed" || task["records"].as_array().is_none_or(Vec::is_empty) {
         let empty = if task["state"] == "observed" && company {
                 "등록된 회사 큐 없음 · 원격 회사 이슈 수를 뜻하지 않음 · 기존 큐는 별도 보존"
@@ -1228,16 +1324,18 @@ fn task_list(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, sele
         return Ok(());
     }
     if height > 1 {
-        let header = if company { plain("요청번호·제목 │ 업무 상태 │ 중요도 · 전체 단계흐름 / 상하위", columns) }
+        let header = if company {
+            let labels = &style["queue"]["columns"]["labels"];
+            company_table_row([labels[0].as_str().unwrap_or(""),labels[1].as_str().unwrap_or(""),labels[2].as_str().unwrap_or(""),labels[3].as_str().unwrap_or(""),labels[4].as_str().unwrap_or("")], columns, &style["queue"])
+        }
             else { queue_row("요청", "분류", "작업 목표", columns) };
-        write!(output[1], "{header}")?;
+        write!(output[1], "\x1b[{heading_color}m{header}\x1b[0m")?;
     }
     if company {
-        let page = company_queue_page(task, columns, usize::from(height.saturating_sub(2)), selected,
-            task["list_offset"].as_u64().unwrap_or(0) as usize);
+        let page = company_queue_page(task, columns, usize::from(height.saturating_sub(2)), selected, &style["queue"]);
         for (index, (id, line)) in page.into_iter().enumerate() {
-            if Some(id) == selected && line.starts_with('│') { write!(output[index + 2], "\x1b[7m")?; }
-            write!(output[index + 2], "{line}\x1b[0m")?;
+            if Some(id) == selected && line.starts_with('│') { write!(output[index + 2], "\x1b[{}m", style["queue"]["colors"]["selected"].as_str().unwrap_or("7"))?; }
+            write!(output[index + 2], "{}\x1b[0m", colored_stage_cells(&line, &style["queue"]))?;
         }
         return Ok(());
     }
@@ -1245,7 +1343,7 @@ fn task_list(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, sele
     for (index, record) in task["records"].as_array().into_iter().flatten().skip(first).take(usize::from(height.saturating_sub(2))).enumerate() {
         let output = &mut output[index + 2];
         if record["id"].as_i64() == selected { write!(output, "\x1b[7m")?; }
-        let row = if company { company_queue_row(record, columns) }
+        let row = if company { company_queue_row(record, columns, &style["queue"]) }
             else { queue_row(&format!("#{} {}", record["id"], string(record, "text")),
                 classification_label(record), &string(record, "goal"), columns) };
         write!(output, "{row}\x1b[0m")?;
@@ -1272,7 +1370,7 @@ fn selection_owned(task: &Value, selected: Option<i64>) -> bool {
             && record["owner_tool"] == "codex" && record["owner_thread"] == task["thread"]))
 }
 
-fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, offset: &mut usize, selected: Option<i64>) -> Result<()> {
+fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, offset: &mut usize, selected: Option<i64>, style: &Value) -> Result<()> {
     let company = task["view"] == "company";
     let expanded = company || task["expanded"] == true || task["state"] != "observed";
     let mut lines = Vec::new();
@@ -1293,7 +1391,7 @@ fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, o
     }
     for record in task["records"].as_array().into_iter().flatten().filter(|record| record["id"].as_i64() == selected) {
         if company {
-            lines.extend([format!("요청 #{}: {}", record["id"], string(record, "text")),
+            let identity = vec![format!("요청 #{}: {}", record["id"], string(record, "text")),
                 format!("업무 상태: {} · {}", string(record, "business_status_label"), company_priority(record)),
                 company_relation(record),
                 format!("실행 상태: {} · 실행 현재 단계: {}", string(record, "execution_status"),
@@ -1301,7 +1399,8 @@ fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, o
                 format!("접수: {} · 수정: {}", string(record, "received_at"), string(record, "updated_at")),
                 format!("계약: {} · API 준비: {} · CAS: {}", task["company_api"]["api_version"],
                     task["company_api"]["api_ready"], record["version"]),
-                "API 순서·진행률 원값 유지 · 조회 전용 · 실행·완료 확인 불가".into()]);
+                "API 순서·진행률 원값 유지 · 조회 전용 · 실행·완료 확인 불가".into()];
+            let mut workflow = Vec::new();
             if record["business_workflow"].is_object() {
                 let stages = record["workflow_flow"].as_array().into_iter().flatten().map(|stage| {
                     let label = string(stage, "label");
@@ -1310,20 +1409,27 @@ fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, o
                         Some("failed") => format!("[실패 {label}]"), _ => label,
                     }
                 }).collect::<Vec<_>>().join(" → ");
-                lines.push(format!("업무 정의: {} v{} · {stages}",
+                workflow.push(format!("업무 정의: {} v{} · {stages}",
                     string(&record["business_workflow"], "definition_id"), record["business_workflow"]["version"]));
-            } else { lines.push("업무 정의: API 미제공".into()); }
+            } else { workflow.push("업무 정의: API 미제공".into()); }
+            let mut current_stage = Vec::new();
             if let Some(label) = record["business_current_stage"]["label"].as_str().filter(|v| !v.is_empty()) {
-                lines.push(format!("업무 현재 단계: {label}"));
+                current_stage.push(format!("업무 현재 단계: {label}"));
                 if let Some(reason) = record["business_current_stage"]["reason"].as_str().filter(|v| !v.is_empty()) {
-                    lines.push(format!("단계 근거: {reason}"));
+                    current_stage.push(format!("단계 근거: {reason}"));
                 }
-            } else { lines.push("업무 현재 단계: API 미제공".into()); }
+            } else { current_stage.push("업무 현재 단계: API 미제공".into()); }
+            let mut user_report = Vec::new();
             for (key, label) in [("current_description", "현재 설명"), ("next_action", "다음 행동"),
                 ("user_reported_current_progress", "사용자 보고 진행(API 집계와 별개)")] {
                 if let Some(value) = record["user_report"][key].as_str().filter(|v| !v.is_empty()) {
-                    lines.push(format!("{label}: {value}"));
+                    user_report.push(format!("{label}: {value}"));
                 }
+            }
+            let mut sections = HashMap::from([("identity", identity), ("workflow", workflow),
+                ("current_stage", current_stage), ("user_report", user_report), ("connection", connection_lines.clone())]);
+            for section in style["queue"]["detail_sections"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                lines.extend(sections.remove(section).unwrap_or_default());
             }
             continue;
         }
@@ -1345,7 +1451,7 @@ fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, o
                 format!("확인 근거: {}", artifact["confirmation_reference"])]);
         }
     }
-    lines.extend(connection_lines);
+    if !company || lines.is_empty() { lines.extend(connection_lines); }
     if task["limited"] == true { lines.push("연결 요청 목록 일부만 표시".into()); }
     if !company {
         if let Some(subagents) = task["subagents"].as_str() { lines.push(format!("별도 서브 실행 관측: {subagents}")); }
@@ -1389,7 +1495,10 @@ fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, o
     let visible = usize::from(height.saturating_sub(1));
     *offset = (*offset).min(wrapped.len().saturating_sub(visible));
     for (index, line) in wrapped.iter().skip(*offset).take(visible).enumerate() {
-        write!(output[index], "{}", plain(line, columns))?;
+        let line = plain(line, columns);
+        if company {
+            write!(output[index], "\x1b[{}m{line}\x1b[0m", style["queue"]["colors"]["detail"].as_str().unwrap_or("0"))?;
+        } else { write!(output[index], "{line}")?; }
     }
     if height > 0 {
         let output = &mut output[usize::from(height - 1)];
@@ -1482,11 +1591,11 @@ fn render_view(
         let columns = usize::from(width);
         let body_height = height - 2;
         if let Some((task, offset)) = task_detail {
-            task_overlay(&mut rows, width, body_height, task, offset, selected)?;
+            task_overlay(&mut rows, width, body_height, task, offset, selected, style)?;
         } else if actions.open {
             action_hits.extend(actions.overlay(&mut rows, width, body_height)?);
         } else {
-            task_list(&mut rows, width, body_height, task, selected)?;
+            task_list(&mut rows, width, body_height, task, selected, style)?;
         }
         let system = format!("{} {} {} · {date}", string(values, "sys_cpu"), string(values, "sys_ram"), string(values, "sys_battery"));
         let system_width = unicode_width::UnicodeWidthStr::width(system.as_str());
@@ -1513,7 +1622,7 @@ fn render_view(
             action_hits.extend(hits);
         }
     } else if let Some((task, offset)) = task_detail {
-        task_overlay(&mut rows, width, height, task, offset, selected)?;
+        task_overlay(&mut rows, width, height, task, offset, selected, style)?;
     } else if actions.open {
         action_hits.extend(actions.overlay(&mut rows, width, height)?);
     } else {
@@ -1615,7 +1724,7 @@ fn render_view(
 fn view(args: &[String]) -> Result<()> {
     use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
     use crossterm::{cursor, event, execute, terminal};
-    let style: Value = serde_json::from_str(include_str!("../view.json"))?;
+    let style = load_view()?;
     let mut actions = actions::Actions::new(&style["actions"])?;
     let options = view_options(args)?;
     let own_pane = view_pane();
@@ -1696,7 +1805,6 @@ fn view(args: &[String]) -> Result<()> {
         let notices = if actions.message.is_empty() { notifications.clone() }
             else { format!("{} · {notifications}", actions.message) };
         notification_offset = notification_offset.min(notices.chars().count().saturating_sub(1));
-        task["list_offset"] = json!(task_offset);
         let mut action_hits = render_view(&mut output, &mut frame, &values, &notices, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task))?;
         let mut rendered_size = terminal::size()?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1731,7 +1839,6 @@ fn view(args: &[String]) -> Result<()> {
                 if show_subagents { task["subagents"] = json!(subagents); }
                 let notice = if actions.message.is_empty() { notifications.clone() }
                     else { format!("{} · {notifications}", actions.message) };
-                task["list_offset"] = json!(task_offset);
                 action_hits = render_view(&mut output, &mut frame, &values, &notice, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task))?;
                 rendered_size = terminal::size()?;
             }
@@ -1788,11 +1895,6 @@ fn view(args: &[String]) -> Result<()> {
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('a') => { task_open = false; actions.toggle(); },
                     Event::Key(_) if task_open => (),
-                    Event::Key(key) if key.kind == KeyEventKind::Press && !task_open && !actions.open && task["view"] == "company"
-                        && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) => {
-                        let page = usize::from(rendered_size.1.saturating_sub(4)).max(1);
-                        task_offset = if key.code == KeyCode::PageUp { task_offset.saturating_sub(page) } else { task_offset.saturating_add(page) };
-                    }
                     Event::Key(key) if key.kind == KeyEventKind::Press && !actions.open && matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k' | 'ㅓ' | 'ㅏ')) => {
                         task_offset = 0;
                         if let Some(records) = task["records"].as_array().filter(|records| !records.is_empty()) {
@@ -1821,7 +1923,7 @@ fn view(args: &[String]) -> Result<()> {
                                 if let Some(record) = completed_selection(&task, selected_task) { actions.confirm_completion(record, scope.as_ref()); }
                             } else if !task_open && !actions.open && mouse.row >= 2 && mouse.row < rendered_size.1.saturating_sub(2) {
                                 let clicked = if task["view"] == "company" {
-                                    company_queue_page(&task, usize::from(rendered_size.0), usize::from(rendered_size.1.saturating_sub(4)), selected_task, task_offset)
+                                    company_queue_page(&task, usize::from(rendered_size.0), usize::from(rendered_size.1.saturating_sub(4)), selected_task, &style["queue"])
                                         .get(usize::from(mouse.row - 2)).map(|(id, _)| *id)
                                 } else {
                                     let index = task_page(&task, selected_task, rendered_size.1.saturating_sub(2)) + usize::from(mouse.row - 2);
@@ -1861,7 +1963,6 @@ fn view(args: &[String]) -> Result<()> {
                 }
                 let notifications = if actions.message.is_empty() { notifications.clone() }
                     else { format!("{} · {notifications}", actions.message) };
-                task["list_offset"] = json!(task_offset);
                 action_hits = render_view(&mut output, &mut frame, &values, &notifications, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task))?;
                 rendered_size = terminal::size()?;
             }
@@ -1872,6 +1973,12 @@ fn view(args: &[String]) -> Result<()> {
 fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let result = match args.first().map(String::as_str) {
+        Some("config-check") => (|| -> Result<()> {
+            let view = load_view()?;
+            let bar = load_bar(&view)?;
+            println!("{}", json!({"heading":view["queue"]["heading"],"max_rows":view["queue"]["max_rows"],"target_content_rows":bar["target_content_rows"],"view_path":home().join(".config/herdr/view.json"),"bar_path":home().join(".config/herdr/bar.json")}));
+            Ok(())
+        })(),
         Some("status") => {
             status(args.iter().any(|s| s == "--sidebar-only"));
             Ok(())
