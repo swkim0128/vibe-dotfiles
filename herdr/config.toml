@@ -43,6 +43,14 @@ height = "90%"
 description = "사용자 용어·호출 표현 트리 지도"
 
 [[keys.command]]
+key = "prefix+d"
+type = "popup"
+command = 'bash "$HOME/.config/herdr/document-review-popup.sh"'
+width = "90%"
+height = "90%"
+description = "확인 필요 문서와 Markdown 본문"
+
+[[keys.command]]
 key = "prefix+i"
 type = "popup"
 command = 'bash "$HOME/.config/herdr/bar-control.sh"'

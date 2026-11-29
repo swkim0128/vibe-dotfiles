@@ -26,6 +26,14 @@ placement = "tab"
 command = ["../../runtime/target/release/vibe-herdr", "view"]
 
 [[panes]]
+id = "documents"
+title = "확인 필요 문서"
+placement = "popup"
+width = "90%"
+height = "90%"
+command = ["bash", "-c", 'exec bash "$HOME/.config/herdr/document-review-popup.sh"']
+
+[[panes]]
 id = "popup"
 title = "현재 상태 · 팝업"
 placement = "popup"
