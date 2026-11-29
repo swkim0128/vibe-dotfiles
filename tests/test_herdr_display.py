@@ -325,6 +325,30 @@ class CompanyQueueProjectionTests(unittest.TestCase):
         self.assertFalse(result["company_api"]["api_ready"])
         self.assertEqual(json.dumps(self.envelope, sort_keys=True), before)
 
+    def test_latest_user_report_is_optional_and_does_not_change_business_or_execution(self):
+        child = self.envelope["result"]["items"][1]
+        child["execution_status"] = "queued"
+        child["parent_link"] = {"kind": "user_confirmed_pending", "remote_parent_asserted": False}
+        report = {"current_description": "현재 구현 설명", "next_action": "다음 검증",
+                  "user_reported_current_progress": {"text": "사용자 제공 진행", "provenance": "user"}}
+        child["latest_user_input"] = {"text": json.dumps(report), "approval": {"approved": True}, "actor": "user"}
+        before = json.dumps(self.envelope, sort_keys=True)
+        record = hud.company_queue_projection(self.envelope)["records"][1]
+        self.assertEqual(record["user_report"], {"current_description": "현재 구현 설명", "next_action": "다음 검증",
+                                               "user_reported_current_progress": "사용자 제공 진행"})
+        self.assertEqual((record["business_status"], record["execution_status"]), ("in_progress", "queued"))
+        self.assertEqual((record["parent_queue_id"], record["parent_title"]), (20, "상위 짧은 제목"))
+        self.assertNotIn("approval", record)
+        self.assertNotIn("remote_parent_asserted", record)
+        self.assertEqual(json.dumps(self.envelope, sort_keys=True), before)
+        for value in [None, {}, {"text": "invalid JSON"}, {"text": "null"}, {"text": "[]"},
+                      {"text": '{"current_description":42,"next_action":null}' }]:
+            with self.subTest(value=value):
+                child["latest_user_input"] = value
+                row = hud.company_queue_projection(self.envelope)["records"][1]
+                self.assertEqual(row["user_report"], {})
+                self.assertEqual(row["text"], "제목 4")
+
     def test_unknown_version_and_unmapped_status_are_not_inferred(self):
         cases = [("api_version", "future-version"), ("scope", "personal"), ("ordering", None),
                  ("contract_ready", False), ("api_ready", "true")]

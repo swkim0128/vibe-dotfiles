@@ -1040,6 +1040,20 @@ mod queue_display_tests {
         let detail = detail.into_iter().map(String::from_utf8).collect::<std::result::Result<Vec<_>, _>>()?.join("\n");
         assert!(detail.contains("상위 #20 상위 제목"));
         assert!(!detail.contains("스레드:") && !detail.contains("부모 미연결") && !detail.contains("서브 실행 관측"));
+        assert!(!detail.contains("현재 설명:") && !detail.contains("사용자 보고 진행"));
+        task["records"][1]["user_report"] = json!({"current_description":"구현 진행 설명",
+            "next_action":"관련 검증", "user_reported_current_progress":"사용자 원문 진행"});
+        task["records"][1]["execution_status"] = json!("queued");
+        task["records"][1]["business_status_label"] = json!("진행 중");
+        task["records"][1]["parent_link"] = json!({"kind":"user_confirmed_pending", "remote_parent_asserted":false});
+        let mut detail = vec![Vec::new(); 30];
+        task_overlay(&mut detail, 160, 30, &task, &mut 0, Some(4))?;
+        let detail = detail.into_iter().map(String::from_utf8).collect::<std::result::Result<Vec<_>, _>>()?.join("\n");
+        for expected in ["현재 설명: 구현 진행 설명", "다음 행동: 관련 검증",
+            "사용자 보고 진행(API 집계와 별개): 사용자 원문 진행", "업무 상태: 진행 중", "실행 상태: queued", "상위 #20 상위 제목"] {
+            assert!(detail.contains(expected), "missing {expected}");
+        }
+        assert!(!detail.contains("원격 부모") && !detail.contains("실행 승인"));
         task["records"] = json!([]);
         task["total"] = json!(0);
         task["company_api"]["api_ready"] = json!(true);
@@ -1147,6 +1161,12 @@ fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, o
                 format!("계약: {} · API 준비: {} · CAS: {}", task["company_api"]["api_version"],
                     task["company_api"]["api_ready"], record["version"]),
                 "API 순서·진행률 원값 유지 · 조회 전용 · 실행·완료 확인 불가".into()]);
+            for (key, label) in [("current_description", "현재 설명"), ("next_action", "다음 행동"),
+                ("user_reported_current_progress", "사용자 보고 진행(API 집계와 별개)")] {
+                if let Some(value) = record["user_report"][key].as_str().filter(|v| !v.is_empty()) {
+                    lines.push(format!("{label}: {value}"));
+                }
+            }
             continue;
         }
         lines.extend([format!("요청 #{}: {}", record["id"], string(record, "text")),

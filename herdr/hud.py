@@ -550,6 +550,17 @@ def company_queue_projection(envelope):
         record.update(text=item["title"], state=item["business_status_label"],
                       queue_status=item.get("execution_status"), stage=item.get("phase"),
                       needs_review=status == "confirmation_wait")
+        user_input = item.get("latest_user_input")
+        try:
+            reported = json.loads(user_input.get("text", "")) if isinstance(user_input, dict) else {}
+        except (TypeError, ValueError):
+            reported = {}
+        record["user_report"] = {key: reported[key] for key in (
+            "current_description", "next_action", "user_reported_current_progress")
+            if isinstance(reported, dict) and isinstance(reported.get(key), str)}
+        progress_report = reported.get("user_reported_current_progress") if isinstance(reported, dict) else None
+        if isinstance(progress_report, dict) and isinstance(progress_report.get("text"), str):
+            record["user_report"]["user_reported_current_progress"] = progress_report["text"]
         records.append(record)
     # Ordering and child progress belong to the API, including unresolved policies.
     return {"state": "observed", "view": "company", "read_only": True, "binding": None,
