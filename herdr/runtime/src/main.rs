@@ -911,32 +911,116 @@ fn company_relation(record: &Value) -> String {
 }
 
 fn company_priority(record: &Value) -> &str {
-    match (record["urgent"].as_bool(), record["important"].as_bool()) {
-        (Some(true), Some(true)) => "긴급·중요",
-        (Some(false), Some(true)) => "비긴급·중요",
-        (Some(true), Some(false)) => "긴급·비중요",
-        (Some(false), Some(false)) => "비긴급·비중요",
-        _ => "우선순위 미정",
-    }
+    record["importance_label"].as_str().unwrap_or("")
 }
 
 fn company_queue_row(record: &Value, width: usize) -> String {
     let title = format!("#{} {}", record["id"], string(record, "text"));
     let state = string(record, "business_status_label");
-    let relation = format!("{} · {}", company_relation(record), company_priority(record));
-    if width < 32 { return plain(&format!("{title} · {state} · {relation}"), width); }
-    let title_width = ((width - 19) / 2).min(60);
-    let relation_width = width - title_width - 19;
+    let importance = company_priority(record);
+    if width < 32 { return plain(&format!("{title} · {state} · {importance}"), width); }
+    let title_width = width - 25;
     let cell = |value: &str, size: usize| {
         let text = plain(value, size);
         format!("{text}{}", " ".repeat(size.saturating_sub(text.width())))
     };
-    format!("│ {} │ {} │ {} │", cell(&title, title_width), cell(&state, 9), cell(&relation, relation_width))
+    format!("│ {} │ {} │ {} │", cell(&title, title_width), cell(&state, 9), cell(importance, 6))
+}
+
+fn company_queue_rows(record: &Value, width: usize) -> Vec<String> {
+    if width < 2 { return vec![company_queue_row(record, width)]; }
+    let mut rows = vec![company_queue_row(record, width)];
+    let mut row = String::new();
+    let mut used = 0;
+    for (index, stage) in record["workflow_flow"].as_array().into_iter().flatten().enumerate() {
+        let label = plain(&string(stage, "label"), usize::MAX);
+        let (text, color) = match stage["state"].as_str() {
+            Some("current") => (format!("[▶ {label}]"), "1;36"),
+            Some("done") => (format!("[완료 {label}]"), "32"),
+            Some("failed") => (format!("[실패 {label}]"), "31"),
+            _ => (label, "0"),
+        };
+        let text = format!("{}{text}", if index == 0 { "" } else { " → " });
+        row.push_str(&format!("\x1b[{color}m"));
+        for character in text.chars() {
+            let size = character.width().unwrap_or(0);
+            if used + size > width && used > 0 {
+                row.push_str("\x1b[0m"); rows.push(row); row = format!("\x1b[{color}m"); used = 0;
+            }
+            row.push(character); used += size;
+        }
+        row.push_str("\x1b[0m");
+    }
+    if used > 0 { rows.push(row); }
+    let current = &record["business_current_stage"];
+    let metadata = format!("{}{}", company_relation(record),
+        if current["id"].is_null() { format!(" · {}", string(current, "label")) } else { String::new() });
+    let mut row = String::new(); let mut used = 0;
+    for character in plain(&metadata, usize::MAX).chars() {
+        let size = character.width().unwrap_or(0);
+        if used + size > width && used > 0 { rows.push(row); row = String::new(); used = 0; }
+        row.push(character); used += size;
+    }
+    if !row.is_empty() { rows.push(row); }
+    rows
+}
+
+fn company_queue_page(task: &Value, width: usize, height: usize, selected: Option<i64>, offset: usize) -> Vec<(i64, String)> {
+    let records = task["records"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let first = records.iter().position(|record| record["id"].as_i64() == selected).unwrap_or(0);
+    let mut rows = Vec::new();
+    for record in records.iter().skip(first) {
+        let block = company_queue_rows(record, width);
+        let skip = if rows.is_empty() { offset.min(block.len().saturating_sub(height)) } else { 0 };
+        rows.extend(block.into_iter().skip(skip).map(|line| (record["id"].as_i64().unwrap_or(0), line)));
+        if rows.len() >= height { break; }
+    }
+    rows.truncate(height);
+    rows
 }
 
 #[cfg(test)]
 mod queue_display_tests {
     use super::*;
+
+    #[test]
+    fn company_flow_wraps_every_stage_and_visual_pages_reach_the_entire_block() {
+        let labels = ["접수", "요구정의", "계획", "검증 설계", "구현", "로컬 검증", "배포 준비", "배포", "사용자 검토", "완료 확인"];
+        let flow = labels.iter().enumerate().map(|(index, label)| json!({"id":index.to_string(),"label":label,
+            "state":if index == 8 {"current"} else {"neutral"}})).collect::<Vec<_>>();
+        let mut record = json!({"id":4,"text":"아주 긴 한글 제목🙂".repeat(50),"business_status_label":"진행 중",
+            "importance_label":"중요","parent_queue_id":3,"parent_title":"직접 부모 제목",
+            "business_current_stage":{"id":"8"},"workflow_flow":flow});
+        for width in [24, 40, 80, 169] {
+            let rows = company_queue_rows(&record, width);
+            assert!(rows.iter().all(|line| plain(line, usize::MAX).width() <= width));
+            let full = rows.iter().map(|row| plain(row, usize::MAX)).collect::<Vec<_>>().join("");
+            for label in labels { assert!(full.contains(label), "width {width} lost {label}"); }
+            assert!(full.contains("[▶ 사용자 검토]") && full.contains("상위 #3 직접 부모 제목"));
+            assert!(!full.contains("우선순위 미정"));
+            let task = json!({"records":[record.clone()]});
+            let mut reached = String::new();
+            for offset in (0..rows.len()).step_by(2) {
+                let page = company_queue_page(&task, width, 2, Some(4), offset);
+                assert!(page.len() <= 2 && page.iter().all(|(id, _)| *id == 4));
+                reached.push_str(&page.iter().map(|(_, row)| plain(row, usize::MAX)).collect::<Vec<_>>().join(""));
+            }
+            for label in labels { assert!(reached.contains(label), "viewport lost {label}"); }
+            if width >= 32 {
+                let title = plain(&rows[0], usize::MAX);
+                let cells = title.split('│').collect::<Vec<_>>();
+                assert_eq!(cells[2].width(), 11);
+                assert_eq!(cells[3].width(), 8);
+            }
+        }
+        record["workflow_flow"][8]["state"] = json!("neutral");
+        assert!(!company_queue_rows(&record, 169).join("").contains('▶'));
+        // These normalized display outcomes are renderer inputs, not inferred API support.
+        record["workflow_flow"][0]["state"] = json!("done");
+        record["workflow_flow"][1]["state"] = json!("failed");
+        let explicit = company_queue_rows(&record, 169).join("");
+        assert!(explicit.contains("[완료 접수]") && explicit.contains("[실패 요구정의]"));
+    }
 
     #[test]
     fn adapter_snapshot_preserves_company_view_titles_and_legacy_default() {
@@ -1016,9 +1100,9 @@ mod queue_display_tests {
     #[test]
     fn company_flat_rows_keep_status_parent_and_api_progress_within_width() {
         let parent = json!({"id":20,"text":"상위 제목","business_status_label":"대기",
-            "urgent":null,"important":true,"parent_queue_id":null,
+            "urgent":null,"important":true,"importance_label":"중요","parent_queue_id":null,
             "progress":{"numerator":2,"denominator":3,"percent":66.7}});
-        assert_eq!(company_priority(&parent), "우선순위 미정");
+        assert_eq!(company_priority(&parent), "중요");
         assert_eq!(company_relation(&parent), "상위 · 하위 진행 66.7% (2/3)");
         let empty = json!({"progress":{"numerator":0,"denominator":0,"percent":null}});
         assert_eq!(company_relation(&empty), "상위 · 하위 진행 —");
@@ -1037,7 +1121,7 @@ mod queue_display_tests {
             let row = company_queue_row(&child, width);
             assert!(row.width() <= width && row.contains("취소"));
             assert!(row.find("#4").unwrap() < row.find("취소").unwrap());
-            if width >= 80 { assert!(row.contains("상위 #20")); }
+            assert!(company_queue_rows(&child, width).join("\n").contains("상위 #20"));
         }
     }
 
@@ -1056,9 +1140,9 @@ mod queue_display_tests {
         assert!(String::from_utf8(output[0].clone())?.contains("API 준비중"));
         let header = String::from_utf8(output[0].clone())?;
         assert!(!header.contains("부모 미연결") && !header.contains("서브") && !header.contains("연결 미확인"));
-        assert!(String::from_utf8(output[2].clone())?.contains("#20 상위 제목"));
-        let row = String::from_utf8(output[3].clone())?;
-        assert!(row.contains("#4 하위 제목") && row.contains("확인 대기") && row.contains("상위 #20 상위 제목"));
+        let row = String::from_utf8(output[2].clone())?;
+        assert!(row.contains("#4 하위 제목") && row.contains("확인 대기"));
+        assert!(String::from_utf8(output[3].clone())?.contains("상위 #20 상위 제목"));
         assert!(row.starts_with("\x1b[7m"));
         assert!(!selection_owned(&task, Some(4)));
         assert!(completed_selection(&task, Some(4)).is_none());
@@ -1085,15 +1169,17 @@ mod queue_display_tests {
         task["records"][1]["phase"] = Value::Null;
         task["records"][1]["business_workflow"] = json!({"definition_id":"common-workflow", "version":3,
             "execution_binding":false,"stages":[{"id":"request_review","label":"사용자 검토"}]});
+        task["records"][1]["workflow_flow"] = json!([{"id":"request_review","label":"사용자 검토","state":"current"}]);
         task["records"][1]["business_current_stage"] = json!({"id":"request_review","label":"사용자 검토",
             "state":"user_review","reason":"사용자 제공 근거","completion_claim":false});
         let mut detail = vec![Vec::new(); 40];
         task_overlay(&mut detail, 160, 40, &task, &mut 0, Some(4))?;
         let detail = detail.into_iter().map(String::from_utf8).collect::<std::result::Result<Vec<_>, _>>()?.join("\n");
-        assert!(detail.contains("업무 정의: common-workflow v3 · 사용자 검토"));
+        assert!(detail.contains("업무 정의: common-workflow v3 · [▶ 사용자 검토]"));
         assert!(detail.contains("업무 현재 단계: 사용자 검토") && detail.contains("단계 근거: 사용자 제공 근거"));
         assert!(detail.contains("실행 현재 단계: 없음") && !detail.contains("단계 미정의"));
         task["records"][1]["business_current_stage"] = Value::Null;
+        task["records"][1]["workflow_flow"][0]["state"] = json!("neutral");
         let mut detail = vec![Vec::new(); 40];
         task_overlay(&mut detail, 160, 40, &task, &mut 0, Some(4))?;
         let detail = detail.into_iter().map(String::from_utf8).collect::<std::result::Result<Vec<_>, _>>()?.join("\n");
@@ -1123,7 +1209,7 @@ fn task_list(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, sele
         format!("{heading}{} · {}건(대기 {}) · 확인 대기 {} · 조회 {} · ↑↓/jk/ㅓㅏ 선택 / Enter 상세",
             if task["stale"] == true { " · 갱신 실패" } else { "" },
             task["total"], task["queued_count"], task["review_count"].as_u64().unwrap_or(0),
-            task["observed_at"].as_str().and_then(|at| at.get(11..19)).unwrap_or("미확인"))
+            task["observed_at"].as_str().and_then(|at| at.get(11..19)).unwrap_or("미확인")) + " · PgUp/PgDn 흐름"
     } else { format!("{heading}{} · 확인 대기 {} · {}건(대기 {}) · 조회 {} · {} · 연결 {} · ↑↓/jk/ㅓㅏ 선택 / Enter 상세{}",
         if task["read_only"] == true { " · 조회 전용(부모 미연결)" }
             else if task["stale"] == true { " · 갱신 실패" } else { "" },
@@ -1142,9 +1228,18 @@ fn task_list(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, sele
         return Ok(());
     }
     if height > 1 {
-        let header = if company { plain("요청번호·제목 │ 업무 상태 │ 상하위·하위 진행률·우선순위", columns) }
+        let header = if company { plain("요청번호·제목 │ 업무 상태 │ 중요도 · 전체 단계흐름 / 상하위", columns) }
             else { queue_row("요청", "분류", "작업 목표", columns) };
         write!(output[1], "{header}")?;
+    }
+    if company {
+        let page = company_queue_page(task, columns, usize::from(height.saturating_sub(2)), selected,
+            task["list_offset"].as_u64().unwrap_or(0) as usize);
+        for (index, (id, line)) in page.into_iter().enumerate() {
+            if Some(id) == selected && line.starts_with('│') { write!(output[index + 2], "\x1b[7m")?; }
+            write!(output[index + 2], "{line}\x1b[0m")?;
+        }
+        return Ok(());
     }
     let first = task_page(task, selected, height);
     for (index, record) in task["records"].as_array().into_iter().flatten().skip(first).take(usize::from(height.saturating_sub(2))).enumerate() {
@@ -1207,9 +1302,14 @@ fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, o
                 format!("계약: {} · API 준비: {} · CAS: {}", task["company_api"]["api_version"],
                     task["company_api"]["api_ready"], record["version"]),
                 "API 순서·진행률 원값 유지 · 조회 전용 · 실행·완료 확인 불가".into()]);
-            if let Some(workflow) = record["business_workflow"].as_object() {
-                let stages = workflow.get("stages").and_then(Value::as_array).into_iter().flatten()
-                    .filter_map(|stage| stage["label"].as_str()).collect::<Vec<_>>().join(" → ");
+            if record["business_workflow"].is_object() {
+                let stages = record["workflow_flow"].as_array().into_iter().flatten().map(|stage| {
+                    let label = string(stage, "label");
+                    match stage["state"].as_str() {
+                        Some("current") => format!("[▶ {label}]"), Some("done") => format!("[완료 {label}]"),
+                        Some("failed") => format!("[실패 {label}]"), _ => label,
+                    }
+                }).collect::<Vec<_>>().join(" → ");
                 lines.push(format!("업무 정의: {} v{} · {stages}",
                     string(&record["business_workflow"], "definition_id"), record["business_workflow"]["version"]));
             } else { lines.push("업무 정의: API 미제공".into()); }
@@ -1596,6 +1696,7 @@ fn view(args: &[String]) -> Result<()> {
         let notices = if actions.message.is_empty() { notifications.clone() }
             else { format!("{} · {notifications}", actions.message) };
         notification_offset = notification_offset.min(notices.chars().count().saturating_sub(1));
+        task["list_offset"] = json!(task_offset);
         let mut action_hits = render_view(&mut output, &mut frame, &values, &notices, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task))?;
         let mut rendered_size = terminal::size()?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1630,6 +1731,7 @@ fn view(args: &[String]) -> Result<()> {
                 if show_subagents { task["subagents"] = json!(subagents); }
                 let notice = if actions.message.is_empty() { notifications.clone() }
                     else { format!("{} · {notifications}", actions.message) };
+                task["list_offset"] = json!(task_offset);
                 action_hits = render_view(&mut output, &mut frame, &values, &notice, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task))?;
                 rendered_size = terminal::size()?;
             }
@@ -1686,7 +1788,13 @@ fn view(args: &[String]) -> Result<()> {
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('a') => { task_open = false; actions.toggle(); },
                     Event::Key(_) if task_open => (),
+                    Event::Key(key) if key.kind == KeyEventKind::Press && !task_open && !actions.open && task["view"] == "company"
+                        && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) => {
+                        let page = usize::from(rendered_size.1.saturating_sub(4)).max(1);
+                        task_offset = if key.code == KeyCode::PageUp { task_offset.saturating_sub(page) } else { task_offset.saturating_add(page) };
+                    }
                     Event::Key(key) if key.kind == KeyEventKind::Press && !actions.open && matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k' | 'ㅓ' | 'ㅏ')) => {
+                        task_offset = 0;
                         if let Some(records) = task["records"].as_array().filter(|records| !records.is_empty()) {
                             let position = records.iter().position(|record| record["id"].as_i64() == selected_task).unwrap_or(0);
                             let next = if matches!(key.code, KeyCode::Up | KeyCode::Char('k' | 'ㅏ')) { position.saturating_sub(1) } else { (position + 1).min(records.len() - 1) };
@@ -1712,9 +1820,15 @@ fn view(args: &[String]) -> Result<()> {
                                 && usize::from(mouse.column) < unicode_width::UnicodeWidthStr::width(COMPLETION_BUTTON) {
                                 if let Some(record) = completed_selection(&task, selected_task) { actions.confirm_completion(record, scope.as_ref()); }
                             } else if !task_open && !actions.open && mouse.row >= 2 && mouse.row < rendered_size.1.saturating_sub(2) {
-                                let index = task_page(&task, selected_task, rendered_size.1.saturating_sub(2)) + usize::from(mouse.row - 2);
-                                if let Some(record) = task["records"].as_array().and_then(|records| records.get(index)) {
-                                    selected_task = record["id"].as_i64(); task_open = true; task_offset = 0;
+                                let clicked = if task["view"] == "company" {
+                                    company_queue_page(&task, usize::from(rendered_size.0), usize::from(rendered_size.1.saturating_sub(4)), selected_task, task_offset)
+                                        .get(usize::from(mouse.row - 2)).map(|(id, _)| *id)
+                                } else {
+                                    let index = task_page(&task, selected_task, rendered_size.1.saturating_sub(2)) + usize::from(mouse.row - 2);
+                                    task["records"].as_array().and_then(|records| records.get(index)).and_then(|record| record["id"].as_i64())
+                                };
+                                if let Some(id) = clicked {
+                                    selected_task = Some(id); task_open = true; task_offset = 0;
                                 }
                             } else if rendered_size.1 >= 3 && mouse.row == rendered_size.1 - 1
                                 && usize::from(mouse.column) < unicode_width::UnicodeWidthStr::width(TASK_DETAIL_BUTTON) {
@@ -1742,10 +1856,12 @@ fn view(args: &[String]) -> Result<()> {
                 }
                 if was_open && !task_open {
                     follow_queue_top = true;
+                    task_offset = 0;
                     refresh_selection(&task, true, &mut selected_task);
                 }
                 let notifications = if actions.message.is_empty() { notifications.clone() }
                     else { format!("{} · {notifications}", actions.message) };
+                task["list_offset"] = json!(task_offset);
                 action_hits = render_view(&mut output, &mut frame, &values, &notifications, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task))?;
                 rendered_size = terminal::size()?;
             }

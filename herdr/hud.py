@@ -553,6 +553,15 @@ def company_queue_projection(envelope):
                       state=item["business_status_label"],
                       queue_status=item.get("execution_status"), stage=item.get("phase"),
                       needs_review=status == "confirmation_wait")
+        workflow = item.get("business_workflow")
+        stages = workflow.get("stages", []) if isinstance(workflow, dict) else []
+        current = item.get("business_current_stage")
+        current_id = current.get("id") if isinstance(current, dict) else None
+        record["workflow_flow"] = [{"id": stage["id"], "label": stage["label"],
+                                    "state": "current" if current_id is not None and stage["id"] == current_id else "neutral"}
+                                   for stage in stages if isinstance(stage, dict)
+                                   and isinstance(stage.get("id"), str) and isinstance(stage.get("label"), str)]
+        record["importance_label"] = "중요" if item.get("important") is True else "비중요" if item.get("important") is False else ""
         user_input = item.get("latest_user_input")
         try:
             reported = json.loads(user_input.get("text", "")) if isinstance(user_input, dict) else {}

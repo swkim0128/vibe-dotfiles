@@ -383,12 +383,17 @@ class CompanyQueueProjectionTests(unittest.TestCase):
         row = hud.company_queue_projection(self.envelope)["records"][1]
         self.assertEqual(row["business_workflow"], workflow)
         self.assertEqual(row["business_current_stage"], current)
+        self.assertEqual(row["workflow_flow"], [{"id": "request_review", "label": "사용자 검토", "state": "current"}])
+        self.assertEqual(row["importance_label"], "중요")
         self.assertEqual((row["execution_status"], row["phase"]), ("queued", None))
         self.assertEqual(json.dumps(self.envelope, sort_keys=True), before)
         del child["business_current_stage"]
         row = hud.company_queue_projection(self.envelope)["records"][1]
         self.assertEqual(row["business_workflow"], workflow)
         self.assertIsNone(row["business_current_stage"])
+        self.assertEqual(row["workflow_flow"][0]["state"], "neutral")
+        child["important"] = None
+        self.assertEqual(hud.company_queue_projection(self.envelope)["records"][1]["importance_label"], "")
         del child["business_workflow"]
         self.assertIsNone(hud.company_queue_projection(self.envelope)["records"][1]["business_workflow"])
 
