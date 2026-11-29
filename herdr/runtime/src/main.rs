@@ -664,6 +664,13 @@ fn subagent_line(scope: &mut Value, style: &Value) -> String {
     summary
 }
 
+fn queue_display_snapshot(raw: &str) -> Value {
+    let mut snapshot = serde_json::from_str::<Value>(raw).ok().filter(Value::is_object)
+        .unwrap_or_else(|| json!({"state":"failed"}));
+    if snapshot["view"].is_null() { snapshot["view"] = json!("queue"); }
+    snapshot
+}
+
 fn task_observation(scope: Option<&mut Value>, style: &Value) -> Value {
     let Some(scope) = scope else { return json!({"state":"unconnected","reason":"공식 부모 연결 미확인"}); };
     if scope["view_pid"].as_u64() != Some(u64::from(std::process::id())) {
@@ -672,14 +679,12 @@ fn task_observation(scope: Option<&mut Value>, style: &Value) -> Value {
     scope["queue_timeout_seconds"] = style["task"]["queue_timeout_seconds"].clone();
     let script = hud_adapter();
     let python = home().join(string(&style["subagents"], "python_relative_path"));
-    let result = (|| -> Result<Value> {
-        let raw = run(python.to_str().ok_or("invalid adapter Python path")?,
+    let raw = (|| -> Result<String> {
+        run(python.to_str().ok_or("invalid adapter Python path")?,
             &["-B", script.to_str().ok_or("invalid adapter path")?, "--current-task", &scope.to_string()],
-            Duration::from_secs(style["task"]["adapter_timeout_seconds"].as_u64().unwrap_or(6)))?;
-        Ok(serde_json::from_str(&raw)?)
+            Duration::from_secs(style["task"]["adapter_timeout_seconds"].as_u64().unwrap_or(6)))
     })();
-    let mut result = result.unwrap_or_else(|_| json!({"state":"failed"}));
-    if result["view"].is_null() { result["view"] = json!("queue"); }
+    let result = queue_display_snapshot(raw.as_deref().unwrap_or(""));
     if !result["binding"].is_null() && scope["binding"].is_null() {
         scope["binding"] = result["binding"].clone();
     }
@@ -932,6 +937,28 @@ fn company_queue_row(record: &Value, width: usize) -> String {
 #[cfg(test)]
 mod queue_display_tests {
     use super::*;
+
+    #[test]
+    fn adapter_snapshot_preserves_company_view_titles_and_legacy_default() {
+        let titles = [(2, "[온보딩] DB 설계 및 모델링"), (1, "통합몰 업체 이관 · 레거시 동기화"),
+            (3, "통합몰 마이그레이션"), (4, "입점신청 API 개발")];
+        let records = titles.iter().map(|(id, title)| json!({"id":id,"text":title,
+            "business_status_label":"진행 중","business_workflow":{"definition_id":"common-workflow","version":3},
+            "business_current_stage":null,"execution_status":"queued","phase":null})).collect::<Vec<_>>();
+        let company = json!({"state":"observed","view":"company","records":records});
+        let snapshot = queue_display_snapshot(&company.to_string());
+        assert_eq!(snapshot["view"], "company");
+        assert_eq!(snapshot, company);
+        for (record, (id, title)) in snapshot["records"].as_array().unwrap().iter().zip(titles) {
+            assert_eq!((record["id"].as_i64().unwrap(), record["text"].as_str().unwrap()), (id, title));
+            assert!(company_queue_row(record, 240).contains(title));
+        }
+        assert_eq!(queue_display_snapshot(r#"{"state":"observed","records":[]}"#),
+            json!({"state":"observed","view":"queue","records":[]}));
+        for invalid in ["", "invalid JSON", "null", "[]", "42"] {
+            assert_eq!(queue_display_snapshot(invalid), json!({"state":"failed","view":"queue"}));
+        }
+    }
 
     #[test]
     fn deployment_confirmation_stays_visible_in_narrow_queue() {
