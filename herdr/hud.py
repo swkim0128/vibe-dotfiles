@@ -524,7 +524,8 @@ def company_queue_projection(envelope):
         status = item.get("business_status")
         if status not in labels or item.get("business_status_label") != labels[status]:
             raise ValueError("company business status contract unavailable")
-        if (not isinstance(item.get("title"), str) or not isinstance(item.get("received_at"), str)
+        title = item.get("title")
+        if ((title is not None and not isinstance(title, str)) or not isinstance(item.get("received_at"), str)
                 or any(item.get(key) is not None and type(item[key]) is not bool
                        for key in ("urgent", "important"))):
             raise ValueError("company title, receipt or priority contract unavailable")
@@ -547,7 +548,9 @@ def company_queue_projection(envelope):
             "id", "business_status", "business_status_label", "execution_status", "phase",
             "urgent", "important", "received_at", "updated_at", "parent_queue_id", "parent_title",
             "progress", "source", "version")}
-        record.update(text=item["title"], state=item["business_status_label"],
+        title_missing = title is None or not title.strip()
+        record.update(text="제목 없음" if title_missing else title, title_missing=title_missing,
+                      state=item["business_status_label"],
                       queue_status=item.get("execution_status"), stage=item.get("phase"),
                       needs_review=status == "confirmation_wait")
         user_input = item.get("latest_user_input")

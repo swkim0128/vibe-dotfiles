@@ -349,6 +349,29 @@ class CompanyQueueProjectionTests(unittest.TestCase):
                 self.assertEqual(row["user_report"], {})
                 self.assertEqual(row["text"], "제목 4")
 
+    def test_list_uses_only_exact_title_and_missing_title_never_uses_description(self):
+        titles = [(2, "[온보딩] DB 설계 및 모델링"), (1, "통합몰 업체 이관 · 레거시 동기화"),
+                  (3, "통합몰 마이그레이션"), (4, "입점신청 API 개발")]
+        items = self.envelope["result"]["items"][:4]
+        self.envelope["result"]["items"] = items
+        for item, (ident, title) in zip(items, titles):
+            item.update(id=ident, title=title, description="목록에 넣지 않는 설명", request_text="요청 원문")
+            item["latest_user_input"] = {"text": json.dumps({"current_description": "상세 설명 보존"})}
+        before = json.dumps(self.envelope, sort_keys=True)
+        rows = hud.company_queue_projection(self.envelope)["records"]
+        self.assertEqual([(row["id"], row["text"]) for row in rows], titles)
+        self.assertTrue(all(not row["title_missing"] for row in rows))
+        self.assertTrue(all(row["user_report"]["current_description"] == "상세 설명 보존" for row in rows))
+        self.assertEqual(json.dumps(self.envelope, sort_keys=True), before)
+        for title in [None, "", "  \n\t"]:
+            items[0]["title"] = title
+            row = hud.company_queue_projection(self.envelope)["records"][0]
+            self.assertEqual(row["text"], "제목 없음")
+            self.assertTrue(row["title_missing"])
+            self.assertEqual(row["user_report"]["current_description"], "상세 설명 보존")
+        del items[0]["title"]
+        self.assertEqual(hud.company_queue_projection(self.envelope)["records"][0]["text"], "제목 없음")
+
     def test_unknown_version_and_unmapped_status_are_not_inferred(self):
         cases = [("api_version", "future-version"), ("scope", "personal"), ("ordering", None),
                  ("contract_ready", False), ("api_ready", "true")]
