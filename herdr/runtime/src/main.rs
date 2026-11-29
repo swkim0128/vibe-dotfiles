@@ -916,8 +916,17 @@ fn company_priority(record: &Value) -> &str {
 }
 
 fn company_queue_row(record: &Value, width: usize) -> String {
-    plain(&format!("#{} {} · {} · {} · {}", record["id"], string(record, "business_status_label"),
-        company_relation(record), company_priority(record), string(record, "text")), width)
+    let title = format!("#{} {}", record["id"], string(record, "text"));
+    let state = string(record, "business_status_label");
+    let relation = format!("{} · {}", company_relation(record), company_priority(record));
+    if width < 32 { return plain(&format!("{title} · {state} · {relation}"), width); }
+    let title_width = ((width - 19) / 2).min(60);
+    let relation_width = width - title_width - 19;
+    let cell = |value: &str, size: usize| {
+        let text = plain(value, size);
+        format!("{text}{}", " ".repeat(size.saturating_sub(text.width())))
+    };
+    format!("│ {} │ {} │ {} │", cell(&title, title_width), cell(&state, 9), cell(&relation, relation_width))
 }
 
 #[cfg(test)]
@@ -996,6 +1005,13 @@ mod queue_display_tests {
                 assert!(company_queue_row(&child, width).width() <= width);
             }
         }
+        child["text"] = json!("긴 작업 제목 ".repeat(100));
+        for width in [40, 80, 120] {
+            let row = company_queue_row(&child, width);
+            assert!(row.width() <= width && row.contains("취소"));
+            assert!(row.find("#4").unwrap() < row.find("취소").unwrap());
+            if width >= 80 { assert!(row.contains("상위 #20")); }
+        }
     }
 
     #[test]
@@ -1011,12 +1027,19 @@ mod queue_display_tests {
         let mut output = vec![Vec::new(); 4];
         task_list(&mut output, 120, 4, &task, Some(4))?;
         assert!(String::from_utf8(output[0].clone())?.contains("API 준비중"));
-        assert!(String::from_utf8(output[2].clone())?.contains("#20 대기"));
+        let header = String::from_utf8(output[0].clone())?;
+        assert!(!header.contains("부모 미연결") && !header.contains("서브") && !header.contains("연결 미확인"));
+        assert!(String::from_utf8(output[2].clone())?.contains("#20 상위 제목"));
         let row = String::from_utf8(output[3].clone())?;
-        assert!(row.contains("#4 확인 대기") && row.contains("상위 #20 상위 제목"));
+        assert!(row.contains("#4 하위 제목") && row.contains("확인 대기") && row.contains("상위 #20 상위 제목"));
         assert!(row.starts_with("\x1b[7m"));
         assert!(!selection_owned(&task, Some(4)));
         assert!(completed_selection(&task, Some(4)).is_none());
+        let mut detail = vec![Vec::new(); 20];
+        task_overlay(&mut detail, 160, 20, &task, &mut 0, Some(4))?;
+        let detail = detail.into_iter().map(String::from_utf8).collect::<std::result::Result<Vec<_>, _>>()?.join("\n");
+        assert!(detail.contains("상위 #20 상위 제목"));
+        assert!(!detail.contains("스레드:") && !detail.contains("부모 미연결") && !detail.contains("서브 실행 관측"));
         task["records"] = json!([]);
         task["total"] = json!(0);
         task["company_api"]["api_ready"] = json!(true);
@@ -1037,14 +1060,19 @@ fn task_list(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, sele
         else if company { "회사 업무 큐" }
         else if task["company_api"].is_object() { "전체 작업 큐 · 회사계약 미연결" }
         else { "전체 작업 큐" };
-    let title = format!("{heading}{} · 확인 대기 {} · {}건(대기 {}) · 조회 {} · {} · 연결 {} · ↑↓/jk/ㅓㅏ 선택 / Enter 상세{}",
+    let title = if company {
+        format!("{heading}{} · {}건(대기 {}) · 확인 대기 {} · 조회 {} · ↑↓/jk/ㅓㅏ 선택 / Enter 상세",
+            if task["stale"] == true { " · 갱신 실패" } else { "" },
+            task["total"], task["queued_count"], task["review_count"].as_u64().unwrap_or(0),
+            task["observed_at"].as_str().and_then(|at| at.get(11..19)).unwrap_or("미확인"))
+    } else { format!("{heading}{} · 확인 대기 {} · {}건(대기 {}) · 조회 {} · {} · 연결 {} · ↑↓/jk/ㅓㅏ 선택 / Enter 상세{}",
         if task["read_only"] == true { " · 조회 전용(부모 미연결)" }
             else if task["stale"] == true { " · 갱신 실패" } else { "" },
         task["review_count"].as_u64().unwrap_or(0), task["total"], task["queued_count"],
         task["observed_at"].as_str().and_then(|at| at.get(11..19)).unwrap_or("미확인"),
         string(task, "subagent_summary"),
         task["thread"].as_str().unwrap_or("미확인").chars().take(8).collect::<String>(),
-        if task["limited"] == true { " · 최근12건" } else { "" });
+        if task["limited"] == true { " · 최근12건" } else { "" }) };
     write!(output[0], "\x1b[1;36m{}\x1b[0m", plain(&title, columns))?;
     if task["state"] != "observed" || task["records"].as_array().is_none_or(Vec::is_empty) {
         let empty = if task["state"] == "observed" && company {
@@ -1055,7 +1083,7 @@ fn task_list(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, sele
         return Ok(());
     }
     if height > 1 {
-        let header = if company { plain("요청 · 업무 상태 · 상하위/하위 진행률 · 우선순위 · 제목", columns) }
+        let header = if company { plain("요청번호·제목 │ 업무 상태 │ 상하위·하위 진행률·우선순위", columns) }
             else { queue_row("요청", "분류", "작업 목표", columns) };
         write!(output[1], "{header}")?;
     }
@@ -1094,11 +1122,14 @@ fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, o
     let company = task["view"] == "company";
     let expanded = company || task["expanded"] == true || task["state"] != "observed";
     let mut lines = Vec::new();
-    let mut connection_lines = vec![format!("스레드: {}", string(task, "thread")),
+    let mut connection_lines = if company {
+        vec![format!("회사 API: {} · 조회 전용", task["company_api"]["api_version"]),
+            format!("조회: {} · {}", string(task, "observed_at"), string(task, "reason"))]
+    } else { vec![format!("스레드: {}", string(task, "thread")),
         format!("관측: {} · 확인 {} · {} {}", string(task, "state"), string(task, "observed_at"), string(task, "phase"), string(task, "error_type")),
         format!("연결: {}", task["reason"].as_str().unwrap_or(if task["state"] == "observed" {
             "공식 부모 thread/PID/cwd 검증 · public vibe queue" } else { "검증/조회 미완료" })),
-        "에이전트·thread·pane은 별개 · 실행/접수/열람은 완료·승인 근거 아님".into()];
+        "에이전트·thread·pane은 별개 · 실행/접수/열람은 완료·승인 근거 아님".into()] };
     if task["stale"] == true {
         lines.push(format!("갱신 실패 · 마지막 조회 {}", string(task, "observed_at")));
     }
@@ -1138,7 +1169,9 @@ fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, o
     }
     lines.extend(connection_lines);
     if task["limited"] == true { lines.push("연결 요청 목록 일부만 표시".into()); }
-    if let Some(subagents) = task["subagents"].as_str() { lines.push(format!("별도 서브 실행 관측: {subagents}")); }
+    if !company {
+        if let Some(subagents) = task["subagents"].as_str() { lines.push(format!("별도 서브 실행 관측: {subagents}")); }
+    }
     if !expanded {
         if let Some(record) = task["records"].as_array().into_iter().flatten().find(|record| record["id"].as_i64() == selected) {
             let result = record["result"].as_str().filter(|v| !v.is_empty()).unwrap_or("기록된 결과 없음 · v로 근거 확인");
