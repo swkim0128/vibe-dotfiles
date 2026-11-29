@@ -69,7 +69,8 @@ list_documents() {
     [[ "$path" == "$document" ]] || printf '%s\0' "$path"
   done < <(
     if rg --pcre2 --multiline --files-with-matches --null --hidden \
-      --glob '*.md' --glob '!.git/**' --glob '!.obsidian/**' "$review_pattern" "$vault"; then
+      --glob '*.md' --glob '!.git/**' --glob '!.obsidian/**' \
+      --glob '!**/work-log/**' --glob '!**/.work-log/**' "$review_pattern" "$vault"; then
       :
     else
       status=$?
@@ -106,7 +107,7 @@ PERL
     ;;
   preview)
     validate_document
-    exec glow --pager=false --width "${FZF_PREVIEW_COLUMNS:-100}" "$document"
+    exec glow --pager=false --style dark --width "${FZF_PREVIEW_COLUMNS:-100}" "$document"
     ;;
   show-popup)
     [[ -z "$document" ]] || validate_document
