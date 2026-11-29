@@ -903,8 +903,7 @@ fn company_relation(record: &Value) -> String {
     }
     let progress = &record["progress"];
     if progress["percent"].is_null() {
-        if progress["complete"] == false { "상위 · 하위 진행 — (연결 미완)".into() }
-            else { "상위 · 하위 진행 —".into() }
+        "상위 · 하위 진행 —".into()
     } else {
         format!("상위 · 하위 진행 {}% ({}/{})", progress["percent"], progress["numerator"], progress["denominator"])
     }
@@ -1106,6 +1105,7 @@ mod queue_display_tests {
         assert_eq!(company_relation(&parent), "상위 · 하위 진행 66.7% (2/3)");
         let empty = json!({"progress":{"numerator":0,"denominator":0,"percent":null}});
         assert_eq!(company_relation(&empty), "상위 · 하위 진행 —");
+        assert_eq!(company_relation(&json!({"progress":{"numerator":0,"denominator":2,"percent":null,"complete":false}})), "상위 · 하위 진행 —");
         let mut child = json!({"id":4,"text":"하위 제목","parent_queue_id":20,
             "parent_title":"긴 상위 제목🙂".repeat(30),"urgent":true,"important":false});
         for label in ["대기", "진행 중", "확인 대기", "조건 대기", "보류", "완료", "취소"] {
