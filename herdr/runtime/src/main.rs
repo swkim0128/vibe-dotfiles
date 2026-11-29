@@ -1054,6 +1054,24 @@ mod queue_display_tests {
             assert!(detail.contains(expected), "missing {expected}");
         }
         assert!(!detail.contains("원격 부모") && !detail.contains("실행 승인"));
+        assert!(detail.contains("업무 정의: API 미제공") && detail.contains("업무 현재 단계: API 미제공"));
+        task["records"][1]["phase"] = Value::Null;
+        task["records"][1]["business_workflow"] = json!({"definition_id":"common-workflow", "version":3,
+            "execution_binding":false,"stages":[{"id":"request_review","label":"사용자 검토"}]});
+        task["records"][1]["business_current_stage"] = json!({"id":"request_review","label":"사용자 검토",
+            "state":"user_review","reason":"사용자 제공 근거","completion_claim":false});
+        let mut detail = vec![Vec::new(); 40];
+        task_overlay(&mut detail, 160, 40, &task, &mut 0, Some(4))?;
+        let detail = detail.into_iter().map(String::from_utf8).collect::<std::result::Result<Vec<_>, _>>()?.join("\n");
+        assert!(detail.contains("업무 정의: common-workflow v3 · 사용자 검토"));
+        assert!(detail.contains("업무 현재 단계: 사용자 검토") && detail.contains("단계 근거: 사용자 제공 근거"));
+        assert!(detail.contains("실행 현재 단계: 없음") && !detail.contains("단계 미정의"));
+        task["records"][1]["business_current_stage"] = Value::Null;
+        let mut detail = vec![Vec::new(); 40];
+        task_overlay(&mut detail, 160, 40, &task, &mut 0, Some(4))?;
+        let detail = detail.into_iter().map(String::from_utf8).collect::<std::result::Result<Vec<_>, _>>()?.join("\n");
+        assert!(detail.contains("업무 정의: common-workflow v3 · 사용자 검토"));
+        assert!(detail.contains("업무 현재 단계: API 미제공") && !detail.contains("단계 미정의"));
         task["records"] = json!([]);
         task["total"] = json!(0);
         task["company_api"]["api_ready"] = json!(true);
@@ -1156,11 +1174,24 @@ fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, o
             lines.extend([format!("요청 #{}: {}", record["id"], string(record, "text")),
                 format!("업무 상태: {} · {}", string(record, "business_status_label"), company_priority(record)),
                 company_relation(record),
-                format!("실행 상태: {} · 작업 단계: {}", string(record, "execution_status"), string(record, "phase")),
+                format!("실행 상태: {} · 실행 현재 단계: {}", string(record, "execution_status"),
+                    record["phase"].as_str().filter(|v| !v.is_empty()).unwrap_or("없음")),
                 format!("접수: {} · 수정: {}", string(record, "received_at"), string(record, "updated_at")),
                 format!("계약: {} · API 준비: {} · CAS: {}", task["company_api"]["api_version"],
                     task["company_api"]["api_ready"], record["version"]),
                 "API 순서·진행률 원값 유지 · 조회 전용 · 실행·완료 확인 불가".into()]);
+            if let Some(workflow) = record["business_workflow"].as_object() {
+                let stages = workflow.get("stages").and_then(Value::as_array).into_iter().flatten()
+                    .filter_map(|stage| stage["label"].as_str()).collect::<Vec<_>>().join(" → ");
+                lines.push(format!("업무 정의: {} v{} · {stages}",
+                    string(&record["business_workflow"], "definition_id"), record["business_workflow"]["version"]));
+            } else { lines.push("업무 정의: API 미제공".into()); }
+            if let Some(label) = record["business_current_stage"]["label"].as_str().filter(|v| !v.is_empty()) {
+                lines.push(format!("업무 현재 단계: {label}"));
+                if let Some(reason) = record["business_current_stage"]["reason"].as_str().filter(|v| !v.is_empty()) {
+                    lines.push(format!("단계 근거: {reason}"));
+                }
+            } else { lines.push("업무 현재 단계: API 미제공".into()); }
             for (key, label) in [("current_description", "현재 설명"), ("next_action", "다음 행동"),
                 ("user_reported_current_progress", "사용자 보고 진행(API 집계와 별개)")] {
                 if let Some(value) = record["user_report"][key].as_str().filter(|v| !v.is_empty()) {

@@ -372,6 +372,26 @@ class CompanyQueueProjectionTests(unittest.TestCase):
         del items[0]["title"]
         self.assertEqual(hud.company_queue_projection(self.envelope)["records"][0]["text"], "제목 없음")
 
+    def test_business_definition_and_current_stage_are_independent_of_execution(self):
+        child = self.envelope["result"]["items"][1]
+        workflow = {"definition_id": "common-workflow", "version": 3, "execution_binding": False,
+                    "stages": [{"id": "request_review", "label": "사용자 검토"}]}
+        current = {"id": "request_review", "label": "사용자 검토", "state": "user_review",
+                   "completion_claim": False, "reason": "사용자 제공 근거", "evidence": {"passed": 29, "failed": 5, "all_passed": False}}
+        child.update(business_workflow=workflow, business_current_stage=current, execution_status="queued", phase=None)
+        before = json.dumps(self.envelope, sort_keys=True)
+        row = hud.company_queue_projection(self.envelope)["records"][1]
+        self.assertEqual(row["business_workflow"], workflow)
+        self.assertEqual(row["business_current_stage"], current)
+        self.assertEqual((row["execution_status"], row["phase"]), ("queued", None))
+        self.assertEqual(json.dumps(self.envelope, sort_keys=True), before)
+        del child["business_current_stage"]
+        row = hud.company_queue_projection(self.envelope)["records"][1]
+        self.assertEqual(row["business_workflow"], workflow)
+        self.assertIsNone(row["business_current_stage"])
+        del child["business_workflow"]
+        self.assertIsNone(hud.company_queue_projection(self.envelope)["records"][1]["business_workflow"])
+
     def test_unknown_version_and_unmapped_status_are_not_inferred(self):
         cases = [("api_version", "future-version"), ("scope", "personal"), ("ordering", None),
                  ("contract_ready", False), ("api_ready", "true")]

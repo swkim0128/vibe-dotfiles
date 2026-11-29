@@ -547,7 +547,7 @@ def company_queue_projection(envelope):
         record = {key: item.get(key) for key in (
             "id", "business_status", "business_status_label", "execution_status", "phase",
             "urgent", "important", "received_at", "updated_at", "parent_queue_id", "parent_title",
-            "progress", "source", "version")}
+            "progress", "source", "version", "business_workflow", "business_current_stage")}
         title_missing = title is None or not title.strip()
         record.update(text="제목 없음" if title_missing else title, title_missing=title_missing,
                       state=item["business_status_label"],
