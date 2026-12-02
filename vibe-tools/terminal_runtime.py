@@ -237,6 +237,63 @@ def workspace_panes(cfg, identity):
     return values
 
 
+def require_existing_workspace(cfg, identity):
+    if not isinstance(identity, str) or not identity or sum(
+            workspace["workspace_id"] == identity for workspace in workspaces(cfg)) != 1:
+        raise unsupported(cfg, "기존 workspace ID를 확인하지 못해 탭을 생성하지 않았습니다")
+
+
+def prepare_tab(cfg, name, path):
+    provider = definitions()["providers"][cfg["multiplexer"]]
+    alternative = "vibe-terminal native tab_create --params " + shlex.quote(json.dumps(
+        {"workspace": "<기존 workspace ID>", "cwd": str(path), "label": name}, ensure_ascii=False))
+    if not cfg["herdr_context"] or any(not os.environ.get(key) for key in provider["required_context"]):
+        raise unsupported(cfg, "작업탭의 호출 문맥이 없습니다. 기존 스페이스 조회: vibe-terminal native workspace_list. 지정 생성: " + alternative)
+    keys = provider["context_keys"]
+    current = native(cfg, "pane_current").get("pane", {})
+    expected = {"pane_id": keys["pane"], "workspace_id": keys["workspace"], "tab_id": provider["tab_context"]}
+    if not current.get("terminal_id") or any(current.get(field) != os.environ.get(key) for field, key in expected.items()):
+        raise unsupported(cfg, "실제 호출 패널과 상속된 workspace·tab이 달라 생성하지 않았습니다")
+    workspace = current["workspace_id"]
+    require_existing_workspace(cfg, workspace)
+    state = Path(runtime_paths()["state_dir"])
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (state / "herdr-tabs.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        matches = [tab for tab in tabs(cfg, workspace) if tab.get("label") == name]
+        if len(matches) > 1:
+            raise unsupported(cfg, "같은 이름의 작업탭이 여러 개여서 생성·재사용하지 않았습니다")
+        created = not matches
+        if created:
+            latest = native(cfg, "pane_current").get("pane", {})
+            if any(latest.get(key) != current.get(key) for key in ("pane_id", "terminal_id", "tab_id", "workspace_id")):
+                raise unsupported(cfg, "작업탭 준비 중 실제 호출 패널이 바뀌어 생성하지 않았습니다")
+            result = native(cfg, "tab_create", workspace=workspace, cwd=str(path), label=name)
+            selected, tab = result.get("root_pane", {}), result.get("tab", {})
+        else:
+            tab = matches[0]
+            panes = [pane for pane in workspace_panes(cfg, workspace) if pane.get("tab_id") == tab.get("tab_id")]
+            selected = panes[0] if len(panes) == 1 else {}
+        if (not selected.get("pane_id") or not selected.get("terminal_id") or not tab.get("tab_id")
+                or tab.get("wspace_id", tab.get("workspace_id")) != workspace or tab.get("pane_count") != 1
+                or selected.get("workspace_id") != workspace or selected.get("tab_id") != tab["tab_id"]
+                or selected.get("cwd") != str(path) or selected.get("foreground_cwd", str(path)) != str(path)):
+            raise unsupported(cfg, "작업탭의 실제 pane·terminal·cwd가 미확정입니다. 생성 결과를 확인하고 재생성하지 마세요")
+        candidate = bool(selected.get("agent"))
+        if not candidate:
+            await_execution_shell(cfg, workspace, selected, path)
+        result = {"workspace_id": workspace, "tab_id": tab["tab_id"], "pane_id": selected["pane_id"],
+                  "terminal_id": selected["terminal_id"], "cwd": str(path), "created": created,
+                  "reused": not created and not candidate, "shell_ready": not candidate,
+                  "ai_started": False, "prompt_sent": False,
+                  "completion": "reuse_candidate" if candidate else "shell_prepared"}
+        if candidate:
+            result["requires_thread_verification"] = True
+            result["agent_session"] = selected.get("agent_session")
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
 
 def ensure_workspace(cfg, name, path, verified_aliases=()):
     # Per-session mapping prevents duplicate creation and detects an uncertain prior create.
@@ -387,7 +444,9 @@ def peek_context(cfg, path, command=None, execution=False):
                 raise ValueError("프로젝트 경로에 연결된 workspace ID가 미확인입니다. " + alternative)
             if len(matches) > 1:
                 raise ValueError("프로젝트 경로가 여러 workspace에 있어 실행 위치를 선택하지 않았습니다. " + alternative)
-            workspace = next(iter(matches)) if matches else ensure_workspace(cfg, path.name, path)[0]
+            if not matches:
+                raise ValueError("경로에 연결된 기존 workspace가 없어 생성하지 않았습니다. " + alternative)
+            workspace = next(iter(matches))
             return workspace, None
         if not os.environ.get(context_keys["pane"]):
             raise ValueError("peek의 호출 pane 문맥이 없어 대상 workspace를 추정하지 않았습니다. " + alternative)
@@ -659,6 +718,8 @@ def dispatch(cfg, args):
         expected = {value[1:-1] for value in provider["operations"][options.operation]["argv"] if value.startswith("{")}
         if not isinstance(params, dict) or set(params) != expected or not 0 < options.timeout <= 3600:
             raise ValueError("native 인자와 operation 정의가 일치해야 하고 timeout은 0초 초과 3600초 이하여야 합니다")
+        if options.operation == "tab_create":
+            require_existing_workspace(cfg, params["workspace"])
         result = native(cfg, options.operation, timeout=options.timeout, **params)
         print(result if isinstance(result, str) else json.dumps(result, ensure_ascii=False))
         return 0
@@ -699,16 +760,18 @@ def dispatch(cfg, args):
         return 0
     if command == "main" and len(args) <= 2:
         path = project_path(args[1] if len(args) == 2 else os.environ.get("PARA_PATH", "para"))
-        return dispatch(cfg, ["start", "para", str(path)])
-    if command == "start" and len(args) == 3 and args[1]:
-        name, path = args[1], project_path(args[2])
         if provider["execution"] == "legacy":
-            return tmux_start(name, path)
-        workspace, created = ensure_workspace(cfg, name, path)
+            return tmux_start("para", path)
+        workspace, created = ensure_workspace(cfg, "para", path)
         if cfg["herdr_context"]:
             native(cfg, "workspace_focus", workspace=workspace)
         print(json.dumps({"workspace_id": workspace, "created": created, "cwd": str(path), "attach": "vibe-terminal open"}, ensure_ascii=False))
         return 0
+    if command == "start" and len(args) == 3 and args[1]:
+        name, path = args[1], project_path(args[2])
+        if provider["execution"] == "legacy":
+            return tmux_start(name, path)
+        return prepare_tab(cfg, name, path)
     raise unsupported(cfg, "미지원 명령: " + shlex.join(args))
 
 

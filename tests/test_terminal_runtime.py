@@ -501,6 +501,154 @@ class RuntimeTests(unittest.TestCase):
                 endpoint.unlink()
 
 
+    def task_tab_fixture(self):
+        self.home = self.home.resolve()
+        cfg = {**self.configured(), "herdr_context": True, "provider_context": True}
+        pane, info, tab = self.shell_fixture()
+        tab["label"] = "task"
+        current = {**pane, "pane_id": "w2:p1", "tab_id": "w2:t1", "terminal_id": "caller"}
+        env = {"HERDR_ENV": "1", "HERDR_SOCKET_PATH": str(self.home / "herdr.sock"),
+               "HERDR_WORKSPACE_ID": "w2", "HERDR_TAB_ID": "w2:t1", "HERDR_PANE_ID": "w2:p1"}
+        responses = {"pane_current": {"pane": current}, "workspace_list": {"workspaces": [{"workspace_id": "w2"}]},
+                     "tab_list": {"tabs": []}, "tab_create": {"tab": tab, "root_pane": pane},
+                     "workspace_panes": {"panes": [pane]}, "pane_process_info": {"process_info": info}}
+        return cfg, env, responses
+
+
+    def test_TAB_01_current_workspace_prepares_only_a_shell_tab(self):
+        # Given: an exact caller identity in an existing workspace.
+        cfg, env, responses = self.task_tab_fixture()
+        with patch.dict(os.environ, env), patch.object(runtime, "native", side_effect=lambda _, operation, **params: responses[operation]) as api, contextlib.redirect_stdout(io.StringIO()) as out:
+            # When: prepare a task through the existing start argv.
+            self.assertEqual(runtime.dispatch(cfg, ["start", "task", str(self.home)]), 0)
+        # Then: capture the literal tab parameters and separate shell readiness from AI start.
+        mutations = [(call.args[1], call.kwargs) for call in api.call_args_list if call.args[1] in ("tab_create", "workspace_create", "workspace_focus", "pane_run")]
+        self.assertEqual(mutations, [("tab_create", {"workspace": "w2", "cwd": str(self.home.resolve()), "label": "task"})])
+        self.assertEqual(json.loads(out.getvalue()), {"workspace_id": "w2", "tab_id": "w2:t3", "pane_id": "w2:p3",
+            "terminal_id": "term_exec", "cwd": str(self.home.resolve()), "created": True, "reused": False,
+            "shell_ready": True, "ai_started": False, "prompt_sent": False, "completion": "shell_prepared"})
+
+
+    def test_TAB_02_existing_agent_is_a_candidate_until_native_thread_verification(self):
+        # Given: one matching tab/cwd with a reported agent conversation reference.
+        cfg, env, responses = self.task_tab_fixture()
+        responses["tab_list"] = {"tabs": [responses["tab_create"]["tab"]]}
+        session = {"native_id": "01234567-89ab-4def-8123-456789abcdef"}
+        responses["workspace_panes"]["panes"][0].update(agent="codex", agent_session=session)
+        with patch.dict(os.environ, env), patch.object(runtime, "native", side_effect=lambda _, operation, **params: responses[operation]) as api, contextlib.redirect_stdout(io.StringIO()) as out:
+            # When: request the same task again.
+            runtime.dispatch(cfg, ["start", "task", str(self.home)])
+        # Then: return exact identifiers, without creating or claiming verified reuse.
+        value = json.loads(out.getvalue())
+        self.assertEqual((value["completion"], value["pane_id"], value["tab_id"], value["cwd"], value["agent_session"]),
+                         ("reuse_candidate", "w2:p3", "w2:t3", str(self.home.resolve()), session))
+        self.assertTrue(value["requires_thread_verification"])
+        self.assertFalse(any(value[key] for key in ("created", "reused", "shell_ready", "ai_started", "prompt_sent")))
+        self.assertEqual([call.args[1] for call in api.call_args_list], ["pane_current", "workspace_list", "tab_list", "workspace_panes"])
+
+
+    def test_TAB_02_existing_shell_is_reused_after_exact_cwd_and_process_checks(self):
+        cfg, env, responses = self.task_tab_fixture()
+        responses["tab_list"] = {"tabs": [responses["tab_create"]["tab"]]}
+        with patch.dict(os.environ, env), patch.object(runtime, "native", side_effect=lambda _, operation, **params: responses[operation]) as api, contextlib.redirect_stdout(io.StringIO()) as out:
+            runtime.dispatch(cfg, ["start", "task", str(self.home)])
+        value = json.loads(out.getvalue())
+        self.assertTrue(value["reused"] and value["shell_ready"])
+        self.assertFalse(value["created"])
+        self.assertNotIn("tab_create", [call.args[1] for call in api.call_args_list])
+        self.assertEqual(api.call_args_list[-1].kwargs, {"pane": "w2:p3"})
+
+
+    def test_TAB_03_uncertain_context_or_workspace_creates_nothing(self):
+        for failure in ("absent_context", "missing_context", "wrong_caller", "missing_workspace", "changed_caller"):
+            with self.subTest(failure=failure):
+                cfg, env, responses = self.task_tab_fixture()
+                if failure == "absent_context":
+                    cfg["herdr_context"] = False
+                if failure == "missing_context":
+                    env.pop("HERDR_TAB_ID")
+                if failure == "wrong_caller":
+                    responses["pane_current"]["pane"]["workspace_id"] = "another-workspace"
+                if failure == "missing_workspace":
+                    responses["workspace_list"] = {"workspaces": []}
+                reads = 0
+                def api(_cfg, operation, **params):
+                    nonlocal reads
+                    if operation == "pane_current":
+                        reads += 1
+                        if failure == "changed_caller" and reads > 1:
+                            return {"pane": {**responses[operation]["pane"], "terminal_id": "replacement"}}
+                    return responses[operation]
+                with patch.dict(os.environ, env), patch.object(runtime, "native", side_effect=api) as calls, self.assertRaises(ValueError):
+                    runtime.dispatch(cfg, ["start", "task", str(self.home)])
+                self.assertFalse(any(call.args[1] in ("tab_create", "workspace_create", "workspace_focus", "pane_run") for call in calls.call_args_list))
+
+
+    def test_TAB_03_ambiguous_or_wrong_cwd_candidate_is_not_replaced(self):
+        for failure in ("duplicate_name", "wrong_cwd"):
+            with self.subTest(failure=failure):
+                cfg, env, responses = self.task_tab_fixture()
+                tab = responses["tab_create"]["tab"]
+                responses["tab_list"] = {"tabs": [tab, tab] if failure == "duplicate_name" else [tab]}
+                if failure == "wrong_cwd":
+                    responses["workspace_panes"]["panes"][0]["foreground_cwd"] = "/different/project"
+                with patch.dict(os.environ, env), patch.object(runtime, "native", side_effect=lambda _, operation, **params: responses[operation]) as api, self.assertRaises(ValueError):
+                    runtime.dispatch(cfg, ["start", "task", str(self.home)])
+                self.assertFalse(any(call.args[1] in ("tab_create", "workspace_create", "workspace_focus") for call in api.call_args_list))
+
+
+    def test_TAB_04_failed_or_uncertain_tab_creation_has_no_workspace_fallback(self):
+        for failure in ("server_error", "uncertain_result"):
+            with self.subTest(failure=failure):
+                cfg, env, responses = self.task_tab_fixture()
+                def api(_cfg, operation, **params):
+                    if operation == "tab_create":
+                        if failure == "server_error":
+                            raise ValueError("provider rejected creation")
+                        return {}
+                    return responses[operation]
+                with patch.dict(os.environ, env), patch.object(runtime, "native", side_effect=api) as calls, self.assertRaises(ValueError):
+                    runtime.dispatch(cfg, ["start", "task", str(self.home)])
+                self.assertEqual([call.kwargs for call in calls.call_args_list if call.args[1] == "tab_create"],
+                                 [{"workspace": "w2", "cwd": str(self.home.resolve()), "label": "task"}])
+                self.assertNotIn("workspace_create", [call.args[1] for call in calls.call_args_list])
+
+
+    def test_TAB_05_contextless_peek_without_matching_panes_creates_nothing(self):
+        cfg = self.configured()
+        with patch.object(runtime, "native", return_value={"panes": []}) as api, self.assertRaisesRegex(ValueError, "기존 workspace"):
+            runtime.dispatch(cfg, ["peek", str(self.home)])
+        self.assertEqual([(call.args[1], call.kwargs) for call in api.call_args_list], [("pane_list", {})])
+
+
+    def test_TAB_06_explicit_existing_workspace_is_required_before_tab_creation(self):
+        for known in (True, False):
+            with self.subTest(known=known):
+                cfg = self.configured()
+                params = {"workspace": "w2", "cwd": str(self.home), "label": "task"}
+                def api(_cfg, operation, **values):
+                    if operation == "workspace_list":
+                        return {"workspaces": [{"workspace_id": "w2"}] if known else []}
+                    return {"tab": {"tab_id": "w2:t3"}}
+                with patch.object(runtime, "native", side_effect=api) as calls, contextlib.redirect_stdout(io.StringIO()):
+                    if known:
+                        runtime.dispatch(cfg, ["native", "tab_create", "--params", json.dumps(params)])
+                    else:
+                        with self.assertRaises(ValueError):
+                            runtime.dispatch(cfg, ["native", "tab_create", "--params", json.dumps(params)])
+                self.assertEqual([(call.args[1], call.kwargs) for call in calls.call_args_list],
+                                 [("workspace_list", {})] + ([("tab_create", {"timeout": 20, **params})] if known else []))
+
+
+    def test_TAB_07_main_keeps_its_explicit_workspace_preparation(self):
+        cfg = self.configured()
+        with patch.object(runtime, "ensure_workspace", return_value=("w-main", False)) as ensure, patch.object(runtime, "native") as api, contextlib.redirect_stdout(io.StringIO()) as out:
+            runtime.dispatch(cfg, ["main", str(self.home)])
+        ensure.assert_called_once_with(cfg, "para", self.home.resolve())
+        api.assert_not_called()
+        self.assertEqual(json.loads(out.getvalue())["workspace_id"], "w-main")
+
+
     def test_ghostty_uses_argv_and_clears_old_context(self):
         cfg = self.configured()
         with patch.dict(os.environ, {"TMUX": "old", "CMUX_OTHER": "old", "HERDR_ENV": "1"}), patch.object(runtime.shutil, "which", return_value="/binary with spaces/herdr"), patch.object(runtime.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
@@ -582,7 +730,7 @@ class PublicCliTests(unittest.TestCase):
         self.assertIn("vibe-terminal", result.stderr)
         self.assertFalse((self.home / "state").exists())
 
-    def test_CLI_06_explicit_start_creates_once_then_reuses(self):
+    def test_CLI_06_explicit_workspace_creation_remains_low_level(self):
         # Given: the public CLI with a recording general provider executable.
         fake = self.home / "fake-herdr"
         fake.write_text("#!" + sys.executable + "\n" + '''
@@ -616,16 +764,20 @@ print(json.dumps({"result": result}))
         self.env["VIBE_TERMINAL_BACKENDS"] = str(file)
         path = self.home / "project with spaces"
         path.mkdir()
-        # When: request the same workspace twice through the public shell entrypoint.
-        for created in (True, False):
-            result = self.invoke(["start", "regression-project", str(path)])
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(result.stdout), {"workspace_id": "w3", "created": created,
-                                                       "cwd": str(path), "attach": "vibe-terminal open"})
-        # Then: exactly one creation with literal path/name, followed by generation checks.
+        # When: explicitly request the low-level workspace API through the public CLI.
+        result = self.invoke(["native", "workspace_create", "--params", json.dumps({"cwd": str(path), "label": "regression-project"})])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"workspace": {"workspace_id": "w3", "label": "regression-project"}})
+        # Then: only that explicit API creates a workspace with the literal inputs.
         self.assertEqual([json.loads(line) for line in (self.home / "calls.jsonl").read_text().splitlines()], [
-            ["workspace", "list"], ["workspace", "create", "--cwd", str(path), "--label", "regression-project", "--no-focus"],
-            ["pane", "list", "--workspace", "w3"], ["workspace", "list"], ["pane", "list", "--workspace", "w3"]])
+            ["workspace", "create", "--cwd", str(path), "--label", "regression-project", "--no-focus"]])
+
+
+    def test_TAB_03_public_start_without_context_rejects_before_provider_calls(self):
+        result = self.invoke(["start", "task", str(self.home)])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("native tab_create --params", result.stderr)
+        self.assertFalse((self.home / "state").exists())
 
 
 if __name__ == "__main__":
