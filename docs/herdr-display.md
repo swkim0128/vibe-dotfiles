@@ -12,6 +12,10 @@
 
 재사용한 TUI는 실행 중인 바이너리를 유지하므로 새 실행기 변경 반영은 미확인으로 보고한다. 공식 부모가 연결된 Codex pane에서 `~/.config/herdr/vibe-herdr bar ensure --current --parent-current --relaunch`로 명시 교체할 수 있다. 설치는 부모 대화를 추정하거나 AI CLI를 다시 실행하지 않는다. Herdr 본체 높이 패치도 자동 설치하지 않으며, 목표 높이를 지원하지 않으면 해당 TUI 배치는 미완료로 남는다.
 
+현재 화면 재현에는 `herdr/config.toml`의 `status_indicators="symbols"`, `theme.name="terminal"`과 같은 저장 설정 외에 실행 중인 Herdr 본체·표시 실행기·등록 플러그인을 구분해야 한다. 설정 파일 일치나 PATH 링크 변경만으로 실행 중인 본체가 교체되지는 않는다. 같은 Ghostty 설정은 공통 `gui_config` 단계의 `ghostty/config`로 배포하며 실제 터미널의 테마·폰트 반영은 해당 기기에서 확인한다.
+
+`prefix+i`·`prefix+ㅑ`가 호출하는 `vibe.top-alert.toggle-bar`는 현재 보관 플러그인의 `bar` action과 다르다. 공통 설치기가 연결하는 `herdr/plugins/top-alert/herdr-plugin.toml`에는 `toggle-bar` action이 없어, 별도 로컬 토글 플러그인을 사용하던 화면의 키 동작까지 재현됐다고 판정하지 않는다. 본체 패치의 별도 빌드·배포는 [패치 안내](../herdr/patches/README.md)를 따르고, 토글 플러그인 연결 보완과 실제 적용은 별도 범위로 확인한다.
+
 시스템 지표·Dock 알림·시각은 하단 상태 TUI에서 확인하고, AI pane 제목에는 경로·브랜치·모델·작업 제목을 보고한다. workspace·tab·pane 이름과 agent의 `working/blocked/done/idle/unknown` 상태는 sidebar에서 확인한다. workspace마다 반복되던 시스템 지표 행은 제거했으며 공용 sys_* metadata 갱신은 유지한다. `done`은 Herdr의 관측 상태이며 요청 큐의 완료 상태를 뜻하지 않는다.
 
 Ace가 기존 Codex MCP에 등록돼 있으면 하단 알림에 미읽음 여부를 표시한다. 조회는 화면 렌더링과 분리해 여러 TUI가 공유하는 캐시를 최대 1분에 한 번 갱신한다. 캐시에는 조회 시각과 상태만 저장하고 알림 내용과 읽음 상태는 변경하지 않는다. 성공한 0건은 `Ace 미읽음 없음`, 조회 오류는 `Ace 조회 실패`로 표시한다.

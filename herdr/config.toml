@@ -76,6 +76,7 @@ tab_bar_right = [
   { type = "command", command = "~/.config/herdr/vibe-herdr status --sidebar-only", interval_seconds = 5, timeout_seconds = 4 },
 ]
 
+status_indicators = "symbols"
 [ui.sidebar.agents]
 rows = [
   ["state_icon", { token = "tab", fg = "#f5f5ff", bold = true }],
@@ -96,7 +97,7 @@ delivery = "off"
 enabled = false
 
 [theme]
-name = "catppuccin"
+name = "terminal"
 auto_switch = false
 
 [theme.custom]
