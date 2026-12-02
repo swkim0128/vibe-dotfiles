@@ -135,8 +135,10 @@ git push
 
 이 레포는 설치하지 않습니다. vibe-ai-config 레포의 `install.sh work|personal`이 마켓플레이스 등록·플러그인·MCP·스킬·훅·settings를 설치합니다.
 
-### 선언 기반 머신 설치
+### 두 기기에 같은 전체 설정 배포
 
-`./install.sh work` 또는 `./install.sh personal`로 설치한다. 공통 설치 선언은 `manifests/`, 기기별 차이는 `profiles/<mode>.conf`에서 관리한다. 기능 추가·제외는 설치 목록/설정 선언을 수정하며 설치 실행기에 머신별 기능 분기를 추가하지 않는다.
+vibe-dotfiles는 개인·업무 설정을 구분하지 않는다. 두 기기에 저장소의 같은 전체 설정을 적용한다. `./install.sh`는 저장된 기기 식별값을 유지하며, 기존 `work|personal` 인자도 호환용으로 지원한다. 이 값으로 Herdr나 다른 설정·설치 단계를 선별하지 않는다. 설정 배포 기준은 [프로젝트 지침](AGENTS.md#공통-설정-배포)을 따른다.
 
-`./install.sh work --dry-run`은 설치 없이 선택된 단계·패키지 목록·설정 링크를 출력한다. `manifests/common.conf`가 공통 기본값이며 `profiles/work.conf`·`personal.conf`는 필요한 배열만 덮어쓴다. 두 프로필은 현재 기존 공통 설치 범위를 유지한다. `lib/install-steps.sh`는 각 설치 방식의 공통 실행만 담당한다.
+`manifests/common.conf`의 설치 단계·패키지 목록·설정 링크가 두 기기의 공통 선언이다. `profiles/work.conf`·`personal.conf`는 이 선언을 다르게 덮어쓰지 않는다. `./install.sh work --dry-run`은 설치 없이 동일한 공통 대상을 출력한다. `lib/install-steps.sh`는 기존 공통 설치 동작을 유지한다.
+
+기기 로컬 PID·소켓·작업공간·대화·경로는 각 기기에서 조회하며 복사하지 않는다. 다른 프로젝트의 기기 식별·역할과 인증·개인정보·예약 기동은 별개다. Git에 설정이 도착한 상태와 해당 기기에서 설치·reload를 완료한 상태도 구분한다.

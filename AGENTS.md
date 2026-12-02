@@ -127,9 +127,11 @@ tmux -L verifytest kill-server
 ### 비대상 (본 레포에서 호출 안 함)
 백엔드 분석(`analyze:*`), PHP(`harness:php-review`), 노션/그룹웨어/이슈트래커(`notion-suite:*`/`nworks:*`/`plane-mcp:*`) — 본 레포는 인프라 전용.
 
-## 머신별 설치 선언
-- 진입점: `./install.sh work|personal`. 선언은 `manifests/common.conf` → `profiles/<mode>.conf` 순으로 읽는다.
-- 설치 단계는 `INSTALL_STEPS`, 패키지 파일은 `BREW_FILES`·`NPM_FILES`·`UV_FILES`, 설정 링크는 `CONFIG_LINKS`에서 선언한다. 실행기에 머신별 기능 분기를 추가하지 않는다.
+## 공통 설정 배포
+- 이 레포는 개인·업무 설정을 구분하지 않는다. 두 기기에 저장소의 같은 전체 설정을 배포하며, `work`·`personal`을 이유로 설정이나 설치 단계를 선별·제외하지 않는다.
+- 진입점은 `./install.sh`이며 기존 `work|personal` 인자와 저장된 기기 식별값은 호환용으로 유지한다. 선언은 `manifests/common.conf` → `profiles/<mode>.conf` 순으로 읽되, 두 프로필에서 공통 선언을 다르게 덮어쓰지 않는다.
+- 설치 단계는 `INSTALL_STEPS`, 패키지 파일은 `BREW_FILES`·`NPM_FILES`·`UV_FILES`, 설정 링크는 `CONFIG_LINKS`의 같은 공통 선언을 사용한다. 실행기에 개인·업무 분기를 추가하지 않는다.
+- PID·소켓·workspace·thread·기기 경로는 해당 기기에서 실제 값을 조회한다. 다른 프로젝트의 기기 식별·역할, 인증·개인정보·예약 기동을 설정 배포와 함께 변경하지 않는다.
 - `./install.sh work --dry-run`은 쓰기·다운로드 없이 설치 대상을 확인한다.
 
 ## Herdr 하단 상태 고정

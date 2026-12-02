@@ -91,6 +91,7 @@ tmux -L verifytest kill-server
 - 개인 허브인 `cmux-proj para`·`cmux-proj personal`은 등록된 config의 `personal-git-sync.sh --startup`을 사용한다. 새 AI 시작 전 해당 세션의 personal-sync 창에서 동기화·설치를 완료하며, 기존 세션의 AI 입력은 보존한다. 업무 para는 개인 origin이 아니면 이 단계를 생략한다.
 
 ## 🚀 설치 진입점
+- **설정 배포 기준**: [AGENTS.md의 공통 설정 배포](AGENTS.md#공통-설정-배포)를 따른다. 개인·업무 기기에 같은 전체 설정을 배포한다.
 - **시스템**: `./install.sh` (zsh/tmux/nvim/vibe-tools deploy) — 본 레포 단독 실행 가능
 - **패키지 정본**: brew 는 `Brewfile`(업무 인프라·Codex·Thaw 포함, 두 기기 공통), npm 전역은 `npm-globals.txt`, uv 도구는 `uv-tools.txt`, Catchtype 은 `catchtype/install.sh`(dmg 서명 게이트), mise 전역 설정은 `mise/config.toml` 심링크 — 하네스가 쓰는 도구도 여기 선언해야 새 Mac 에서 빠지지 않는다
 - **설치 확인 함정**: cmux 안에서는 cmux-cli-shims 가 PATH 앞이라 `command -v codex` 가 오판 → `/opt/homebrew/bin/codex --version` 으로 확인. 관리자 아닌 Mac 은 Thaw·Catchtype 을 `~/Applications` 에 설치(sudo 불필요), 그 외 신규 앱 cask 의 `/Applications` 복사는 sudo 로 실패 → 사용자가 직접 설치

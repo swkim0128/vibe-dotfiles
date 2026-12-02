@@ -35,9 +35,9 @@ HUD는 공식 `agent_session`의 전체 native ID와 실제 전경 CLI PID, pane
 
 검증: `cargo clippy --locked --manifest-path herdr/runtime/Cargo.toml -- -D warnings`, `python3 -B tests/test_herdr_display.py`. 기존 Python 검사는 HUD 검증 계약과 이관 전 동작을 확인한다. 실제 Rust 실행·설정 검사·reload는 Herdr 안의 기존 제어 셸에서 수행한다.
 
-### work/personal 사이드바 반영 확인
+### 두 기기의 동일 설정 반영 확인
 
-두 프로필은 `manifests/common.conf`의 같은 `herdr_config` 단계와 설정 링크를 사용한다. 사이드바는 등록된 프로젝트 경로, Git 프로젝트 루트, 현재 경로 순으로 실제 경로를 확인해 Codex를 묶는다. 같은 경로에 Codex가 하나면 프로젝트명을 표시한다. 여러 개면 pane label, 같은 pane·terminal의 agent 별칭, 기존 제목 순으로 표시한다. 두 번째 줄에는 공식 대화 ID의 끝 12자리와 프로젝트명을 표시한다. 공식 ID가 연결되기 전에는 pane ID를 표시한다. 기존 label·별칭·제목과 Herdr의 상태·탭 이동 계약은 그대로 쓴다.
+vibe-dotfiles는 개인·업무 구분 없이 같은 전체 설정을 배포한다. Herdr도 `manifests/common.conf`의 같은 `herdr_config` 단계와 설정 링크를 사용하며, 저장된 기기 식별값으로 설정을 선별하지 않는다. 사이드바는 등록된 프로젝트 경로, Git 프로젝트 루트, 현재 경로 순으로 실제 경로를 확인해 Codex를 묶는다. 같은 경로에 Codex가 하나면 프로젝트명을 표시한다. 여러 개면 pane label, 같은 pane·terminal의 agent 별칭, 기존 제목 순으로 표시한다. 두 번째 줄에는 공식 대화 ID의 끝 12자리와 프로젝트명을 표시한다. 공식 ID가 연결되기 전에는 pane ID를 표시한다. 기존 label·별칭·제목과 Herdr의 상태·탭 이동 계약은 그대로 쓴다.
 
 Catppuccin 본문색으로 제목을 강조하고 상태 아이콘에는 Herdr의 기본 색을 적용한다. 포커스와 탐색 모드의 선택 배경은 서로 다른 톤을 사용한다. Git 동기화, 설정 배포, 화면 반영은 각각 실제 결과를 확인한다.
 
