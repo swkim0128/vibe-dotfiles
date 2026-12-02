@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -698,6 +699,155 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(params["tokens"], {"hud": "HUD 미연결"})
             self.assertEqual(params["ttl_ms"], 15000)
             self.assertNotIn("state", params)
+
+
+class BarToggleTests(unittest.TestCase):
+    """Native calls and socket-kind checks are doubled; no real socket or pane."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="ht-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        (self.root / "herdr.sock").write_text("socket-kind double")
+        socket_double = self.root / "socket-kind.bash"
+        socket_double.write_text('''test() {
+  if [[ $# == 2 && "$1" == -S ]]; then
+    builtin test -f "$2"
+  else
+    builtin test "$@"
+  fi
+}
+''')
+        self.runner = self.root / ".config/herdr/vibe-herdr"
+        self.plugin = self.root / "repo/herdr/plugins/top-alert"
+        self.plugin.mkdir(parents=True)
+        self.release = self.plugin / "../../runtime/target/release/vibe-herdr"
+        for executable in (self.runner, self.release):
+            executable.parent.mkdir(parents=True, exist_ok=True)
+            executable.write_text("#!" + sys.executable + "\n" + '''
+import json, os, sys
+from pathlib import Path
+with (Path(os.environ["HOME"]) / "calls.jsonl").open("a") as out:
+    out.write(json.dumps(["runner", *sys.argv[1:]]) + "\\n")
+print(json.dumps({"status":"reused", "pane_id":"w2:p3"}))
+''')
+            executable.chmod(0o755)
+        binary = self.root / "bin/herdr"
+        binary.parent.mkdir()
+        binary.write_text("#!" + sys.executable + "\n" + '''
+import json, os, sys
+from pathlib import Path
+root = Path(os.environ["HOME"])
+args = sys.argv[1:]
+log = root / "calls.jsonl"
+with log.open("a") as out:
+    out.write(json.dumps(["herdr", *args]) + "\\n")
+fixture = json.loads((root / "fixture.json").read_text())
+case = fixture["case"]
+parent = {"pane_id":"w2:p1", "tab_id":"w2:t1", "workspace_id":"w2", "terminal_id":"parent", "agent":"codex"}
+bar = {"pane_id":"w2:p3", "tab_id":"w2:t1", "workspace_id":"w2", "terminal_id":"bar", "agent":None}
+if args[:2] == ["pane", "get"]:
+    pane = dict(parent if args[2] == "w2:p1" else bar)
+    if case == "wrong_parent" and args[2] == "w2:p1":
+        pane["tab_id"] = "w-other:t1"
+    if case == "terminal_changed" and args[2] == "w2:p3":
+        pane["terminal_id"] = "replacement"
+    result = {"pane":pane}
+elif args[:2] == ["pane", "list"]:
+    panes = [parent]
+    if case != "empty":
+        panes.append(bar)
+    if case == "duplicate":
+        panes.append({**bar, "pane_id":"w2:p4", "terminal_id":"second"})
+    panes.append({**bar, "pane_id":"w2:p9", "tab_id":"w2:t9"})
+    result = {"panes":panes}
+elif args[:2] == ["pane", "process-info"]:
+    pane = args[args.index("--pane") + 1]
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    count = calls.count(["herdr", *args])
+    executable = fixture["runner"] if case != "foreign_binary" else str(root / "foreign")
+    pid = 102 if case == "pid_changed" and count > 1 else 101
+    processes = [{"name":"vibe-herdr", "argv":[executable,"view"], "pid":pid}] if pane != "w2:p1" else []
+    result = {"process_info":{"foreground_processes":processes}}
+elif args[:2] == ["pane", "layout"]:
+    result = {"layout":{"tab_id":"w2:t1", "zoomed":False, "area":{"x":0,"y":0,"width":100,"height":40},
+        "splits":[{"id":"split_0_root","direction":"down"}],
+        "panes":[{"pane_id":"w2:p1","rect":{"x":0,"y":0,"width":100,"height":30}},
+                 {"pane_id":"w2:p3","rect":{"x":0,"y":30,"width":90 if case == "bad_layout" else 100,"height":10}}]}}
+elif args[:3] == ["plugin", "pane", "close"]:
+    result = {"closed":True}
+else:
+    raise SystemExit("Unexpected native call: " + repr(args))
+print(json.dumps({"result":result}))
+''')
+        binary.chmod(0o755)
+        self.env = {**os.environ, "HOME": str(self.root), "PATH": str(binary.parent) + os.pathsep + os.environ["PATH"],
+                    "BASH_ENV": str(socket_double),
+                    "HERDR_PLUGIN_ROOT": str(self.plugin), "HERDR_SOCKET_PATH": str(self.root / "herdr.sock"),
+                    "HERDR_PANE_ID": "w2:p1", "HERDR_TAB_ID": "w2:t1", "HERDR_WORKSPACE_ID": "w2",
+                    "HERDR_PLUGIN_CONTEXT_JSON": json.dumps({"pane_id":"w2:p1", "tab_id":"w2:t1"})}
+
+    def invoke(self, case, mode=None, **environment):
+        (self.root / "fixture.json").write_text(json.dumps({"case":case, "runner":str(self.runner)}))
+        log = self.root / "calls.jsonl"
+        log.write_text("")
+        args = ["bash", str(HERDR.parent / "bin/herdr-bar-control.sh")]
+        if mode:
+            args.append(mode)
+        result = subprocess.run(args, env={**self.env, **environment}, capture_output=True, text=True, timeout=10)
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        return result, calls
+
+    def test_TOGGLE_01_missing_tui_uses_exact_existing_ensure_argv(self):
+        for mode in (None, "ensure"):
+            with self.subTest(mode=mode):
+                result, calls = self.invoke("empty", mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([call for call in calls if call[0] == "runner"],
+                                 [["runner", "bar", "ensure", "--tab", "w2:t1", "--parent-pane", "w2:p1"]])
+                self.assertFalse(any(call[:3] == ["herdr", "plugin", "pane"] for call in calls))
+
+    def test_TOGGLE_02_only_verified_status_pane_closes_or_reuses(self):
+        for mode in (None, "ensure"):
+            with self.subTest(mode=mode):
+                result, calls = self.invoke("single", mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                mutations = [call for call in calls if call[0] == "runner" or call[:4] == ["herdr", "plugin", "pane", "close"]]
+                expected = [["runner", "bar", "ensure", "--tab", "w2:t1", "--parent-pane", "w2:p1"]] if mode else [["herdr", "plugin", "pane", "close", "w2:p3"]]
+                self.assertEqual(mutations, expected)
+                self.assertFalse(any("resize" in call or "--relaunch" in call or "w2:p9" in call for call in calls))
+
+    def test_TOGGLE_03_uncertain_identity_or_layout_creates_and_closes_nothing(self):
+        for case in ("wrong_parent", "duplicate", "terminal_changed", "pid_changed", "bad_layout", "foreign_binary"):
+            for mode in (None, "ensure"):
+                with self.subTest(case=case, mode=mode):
+                    result, calls = self.invoke(case, mode)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("prefix+i", result.stderr)
+                    self.assertFalse(any(call[0] == "runner" or call[:4] == ["herdr", "plugin", "pane", "close"] for call in calls))
+
+    def test_TOGGLE_03_missing_or_conflicting_context_has_no_native_effect(self):
+        for env in ({"HERDR_PLUGIN_CONTEXT_JSON":"{}"}, {"HERDR_TAB_ID":"wrong"}, {"HERDR_WORKSPACE_ID":"wrong"}, {"HERDR_SOCKET_PATH":str(self.root / "missing.sock")}):
+            with self.subTest(env=env):
+                result, calls = self.invoke("empty", **env)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse(any(call[0] == "runner" or call[:4] == ["herdr", "plugin", "pane", "close"] for call in calls))
+
+    def test_TOGGLE_04_manifest_keys_runner_and_install_links_agree(self):
+        config = tomllib.loads((HERDR / "config.toml").read_text())
+        plugin = tomllib.loads((HERDR / "plugins/top-alert/herdr-plugin.toml").read_text())
+        keys = {entry["key"]: entry for entry in config["keys"]["command"]}
+        for key in ("prefix+i", "prefix+ㅑ"):
+            self.assertEqual((keys[key]["type"], keys[key]["command"]), ("plugin_action", "vibe.top-alert.toggle-bar"))
+        actions = {entry["id"]: entry["command"] for entry in plugin["actions"]}
+        self.assertEqual(actions["toggle-bar"], ["bash", "../../../bin/herdr-bar-control.sh"])
+        self.assertEqual(actions["bar"], ["bash", "../../../bin/herdr-bar-control.sh", "ensure"])
+        panes = {entry["id"]: entry["command"] for entry in plugin["panes"]}
+        self.assertEqual(panes["tui"], ["bash", "-c", 'exec "$HOME/.config/herdr/vibe-herdr" view'])
+        declaration = (HERDR.parent / "manifests/common.conf").read_text()
+        self.assertIn('"herdr_config|.config/herdr/bar-control.sh|bin/herdr-bar-control.sh"', declaration)
+        self.assertIn('"herdr_config|.config/herdr/vibe-herdr|herdr/runtime/target/release/vibe-herdr"', declaration)
+        self.assertEqual((HERDR / "plugins/top-alert/../../../bin/herdr-bar-control.sh").resolve(), HERDR.parent / "bin/herdr-bar-control.sh")
 
 
 if __name__ == "__main__":

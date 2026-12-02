@@ -14,7 +14,7 @@
 
 현재 화면 재현에는 `herdr/config.toml`의 `status_indicators="symbols"`, `theme.name="terminal"`과 같은 저장 설정 외에 실행 중인 Herdr 본체·표시 실행기·등록 플러그인을 구분해야 한다. 설정 파일 일치나 PATH 링크 변경만으로 실행 중인 본체가 교체되지는 않는다. 같은 Ghostty 설정은 공통 `gui_config` 단계의 `ghostty/config`로 배포하며 실제 터미널의 테마·폰트 반영은 해당 기기에서 확인한다.
 
-`prefix+i`·`prefix+ㅑ`가 호출하는 `vibe.top-alert.toggle-bar`는 현재 보관 플러그인의 `bar` action과 다르다. 공통 설치기가 연결하는 `herdr/plugins/top-alert/herdr-plugin.toml`에는 `toggle-bar` action이 없어, 별도 로컬 토글 플러그인을 사용하던 화면의 키 동작까지 재현됐다고 판정하지 않는다. 본체 패치의 별도 빌드·배포는 [패치 안내](../herdr/patches/README.md)를 따르고, 토글 플러그인 연결 보완과 실제 적용은 별도 범위로 확인한다.
+`prefix+i`·`prefix+ㅑ`는 `vibe.top-alert.toggle-bar`를 통해 기존 `bin/herdr-bar-control.sh`를 호출한다. 현재 탭에 상태 TUI가 없으면 기존 `bar ensure`로 준비하고, 하나 있으면 pane·terminal·PID·전체 폭 하단 배치를 다시 확인해 해당 상태 TUI만 닫는다. 플러그인의 `bar` action은 같은 helper의 `ensure`로 준비·재사용하며 `tui`는 설치된 표시 실행기를 사용한다. 중복 TUI·문맥 불일치·배치/프로세스 변경은 생성·종료 없이 중단한다. 12행 확대나 본체 패치 빌드·배포는 이 연결에 포함하지 않는다. 본체 반영은 [패치 안내](../herdr/patches/README.md)를 따르며, Git 반영과 각 기기의 플러그인 설치·실제 키 동작 확인은 구분한다.
 
 시스템 지표·Dock 알림·시각은 하단 상태 TUI에서 확인하고, AI pane 제목에는 경로·브랜치·모델·작업 제목을 보고한다. workspace·tab·pane 이름과 agent의 `working/blocked/done/idle/unknown` 상태는 sidebar에서 확인한다. workspace마다 반복되던 시스템 지표 행은 제거했으며 공용 sys_* metadata 갱신은 유지한다. `done`은 Herdr의 관측 상태이며 요청 큐의 완료 상태를 뜻하지 않는다.
 
@@ -146,7 +146,7 @@ compact에서도 `view.json`의 개별 색을 적용해 CPU는 파랑, RAM은 �
 
 하단 알림은 Dock 수집 원본의 모든 앱과 개수를 표시한다. 한 줄 폭을 넘으면 `↔`가 나타나며, 상태 TUI에 포커스를 둔 채 좌우 방향키로 전체 내용을 읽을 수 있다. Home 키는 처음으로 돌아간다. 알림 이동은 지표·시각과 부모 대화 연결에 영향을 주지 않는다.
 
-Herdr에서 `prefix+i` 또는 `prefix+ㅑ`를 누르면 ‘재시작 / 닫기’ 메뉴를 연다. 재시작은 호출한 Codex를 부모로 지정해 기존 `bar ensure` 경로로 TUI를 교체하며, 없으면 새로 실행한다. 닫기는 현재 탭에서 실제 실행 경로와 `view` 인자가 확인된 TUI 하나만 닫는다. 여러 TUI가 있거나 호출 문맥이 달라졌으면 변경하지 않는다. 메뉴 취소는 아무 작업도 하지 않는다. 기존 Codex 대화는 재시작하지 않는다. 전체 폭·목표 외곽 9행과 작업 정보 5행·알림/지표 1행·버튼 1행·테두리 2행 기준은 유지한다. 공식 부모 연결이 없으면 TUI를 재시작해도 작업 목록 조회는 미확인으로 남는다.
+Herdr에서 `prefix+i` 또는 `prefix+ㅑ`를 누르면 현재 탭의 상태 TUI를 토글한다. 없으면 호출한 Codex를 부모로 지정해 기존 `bar ensure` 경로로 준비하고, 하나 있으면 실제 실행 경로·`view` 인자·PID·terminal과 전체 폭 하단 배치를 확인한 뒤 해당 TUI만 닫는다. 여러 TUI가 있거나 호출 문맥이 달라졌으면 변경하지 않는다. 기존 Codex 대화는 재시작하지 않으며 높이는 기존 runtime 계약을 유지한다. 공식 부모 연결이 없으면 TUI를 열어도 작업 목록 조회는 미확인으로 남는다.
 
 ```bash
 ~/.config/herdr/vibe-herdr bar ensure --current
