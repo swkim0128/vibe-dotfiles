@@ -254,7 +254,7 @@ class QueueDisplayTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "legacy fallback disabled"):
                 hud.current_task({"parent_pane": "fixture"})
         self.assertEqual(read_cli.call_count, 1)
-        self.assertEqual(read_cli.call_args.args[0][1:3], ["company-list", "--all"])
+        self.assertEqual(read_cli.call_args.args[0][1:3], ["queue-list", "--all"])
 
     def test_transient_queue_errors_recheck_parent_before_returning_binding(self):
         binding = ["thread", 1, "stamp"]
@@ -272,7 +272,8 @@ class QueueDisplayTests(unittest.TestCase):
                     recheck.reset_mock()
                     read.side_effect = error
                     outcome = hud.current_task({"parent_pane": "fixture"})
-                    self.assertEqual((outcome["state"], outcome["binding"]), ("transient_failure", binding))
+                    self.assertEqual((outcome["state"], outcome["view"], outcome["binding"], outcome["read_only"]),
+                                     ("transient_failure", "unified", None, True))
                     recheck.assert_called_once()
             read.side_effect = None
             read.return_value = SimpleNamespace(stdout="{")
@@ -397,6 +398,86 @@ class CompanyQueueProjectionTests(unittest.TestCase):
         del child["business_workflow"]
         self.assertIsNone(hud.company_queue_projection(self.envelope)["records"][1]["business_workflow"])
 
+    def test_explicit_stage_completions_preserve_current_and_unconfirmed_stages(self):
+        # SCN-COMPANY-STAGES-01: 완료 시각 대신 API 명시 완료를 표시하고 현재·미확인을 보존한다.
+        stages = [("intake", "접수"), ("requirements", "요구 확인"), ("plan", "계획"),
+                  ("test_design", "테스트 설계"), ("implement", "구현"), ("local_verify", "검증"),
+                  ("report", "보고"), ("deploy", "배포"), ("requester_confirm", "확인")]
+        items = self.envelope["result"]["items"][:4]
+        self.envelope["result"]["items"] = items
+        for item, ident in zip(items, [2, 1, 3, 4]):
+            current = "implement" if ident in (1, 3) else "local_verify"
+            item.update(id=ident, business_status="in_progress", business_status_label="진행 중",
+                        execution_status="queued", phase=None, owner={"tool": "codex", "conversation_id": "original-owner"},
+                        parent_queue_id={1: 3, 4: 1}.get(ident), parent_title="부모 제목" if ident in (1, 4) else None,
+                        business_workflow={"version": 4, "schema_version": 2,
+                                           "stages": [{"id": key, "label": label} for key, label in stages]},
+                        business_current_stage={"id": current},
+                        business_stage_statuses=[{"id": key, "status": "completed" if index < 4 else None,
+                                                  "completion": {"actual_completed_at": None, "mode": "user_confirmed",
+                                                                 "provenance": "native_user_statement"} if index < 4 else None}
+                                                 for index, (key, _) in enumerate(stages)])
+        before = json.dumps(self.envelope, sort_keys=True)
+        rows = hud.company_queue_projection(self.envelope)["records"]
+        self.assertEqual([row["id"] for row in rows], [2, 1, 3, 4])
+        for row, item in zip(rows, items):
+            with self.subTest(ident=row["id"]):
+                states = (["completed"] * 4 + ["current", "neutral", "neutral", "neutral", "neutral"]
+                          if row["id"] in (1, 3) else
+                          ["completed"] * 4 + ["neutral", "current", "neutral", "neutral", "neutral"])
+                self.assertEqual(row["workflow_flow"], [{"id": key, "label": label, "state": state}
+                                                       for (key, label), state in zip(stages, states)])
+                self.assertEqual(row["business_stage_statuses"], item["business_stage_statuses"])
+                self.assertEqual((row["parent_queue_id"], row["parent_title"]),
+                                 (item["parent_queue_id"], item["parent_title"]))
+                self.assertEqual((row["execution_status"], row["queue_status"], row["phase"]), ("queued", "queued", None))
+        self.assertEqual(json.dumps(self.envelope, sort_keys=True), before)
+        items[0]["business_stage_statuses"].append({"id": "local_verify", "status": "completed"})
+        self.assertEqual(hud.company_queue_projection(self.envelope)["records"][0]["workflow_flow"][5]["state"], "current")
+
+    def test_hierarchy_metadata_preserves_api_order_visible_and_hidden_parent_context(self):
+        # SCN-COMPANY-HIERARCHY-01: 정렬·부모 재구성 없이 API 표시 계층을 보존한다.
+        items = self.envelope["result"]["items"][:4]
+        self.envelope["result"]["items"] = items
+        self.envelope["result"]["ordering"] = {"mode": "hierarchy_preorder",
+                                                  "applies_to": "roots_and_siblings", "children_contiguous": True}
+        for item, ident, depth, parent in zip(items, [2, 3, 1, 4], [0, 0, 1, 2], [None, None, 3, 1]):
+            ancestors = [] if parent is None else [{"id": 3, "title": "뿌리", "visible": True}]
+            if ident == 4:
+                ancestors.append({"id": 1, "title": "직계 부모", "visible": True})
+            item.update(id=ident, parent_queue_id=parent, parent_title="부모" if parent else None,
+                        display_depth=depth, display_parent_queue_id=parent,
+                        display_parent_hidden=False, ancestor_context=ancestors)
+        before = json.dumps(self.envelope, sort_keys=True)
+        result = hud.company_queue_projection(self.envelope)
+        self.assertEqual([row["id"] for row in result["records"]], [2, 3, 1, 4])
+        self.assertEqual(result["ordering"], self.envelope["result"]["ordering"])
+        for row, item in zip(result["records"], items):
+            for field in ["parent_queue_id", "display_depth", "display_parent_queue_id", "display_parent_hidden", "ancestor_context"]:
+                self.assertEqual(row[field], item[field])
+        self.assertEqual(json.dumps(self.envelope, sort_keys=True), before)
+        items[3].update(display_depth=0, display_parent_queue_id=None, display_parent_hidden=True,
+                        ancestor_context=[{"id": 3, "title": "뿌리", "visible": True},
+                                          {"id": 1, "title": "숨긴 부모", "visible": False}])
+        row = hud.company_queue_projection(self.envelope)["records"][3]
+        self.assertEqual((row["parent_queue_id"], row["display_depth"], row["display_parent_queue_id"]), (1, 0, None))
+        self.assertTrue(row["display_parent_hidden"])
+        self.assertEqual(row["ancestor_context"], items[3]["ancestor_context"])
+
+    def test_stage_statuses_are_optional_but_explicit_non_lists_are_rejected(self):
+        # SCN-COMPANY-STAGES-02: 잘못된 완료 상태 계약을 완료 없음으로 숨기지 않는다.
+        item = self.envelope["result"]["items"][0]
+        item["business_workflow"] = {"stages": [{"id": "intake", "label": "접수"}]}
+        self.assertEqual(hud.company_queue_projection(self.envelope)["records"][0]["workflow_flow"],
+                         [{"id": "intake", "label": "접수", "state": "neutral"}])
+        for invalid in [None, {}, "", False, 0, {"id": "intake"}]:
+            with self.subTest(invalid=invalid):
+                item["business_stage_statuses"] = invalid
+                before = json.dumps(self.envelope, sort_keys=True)
+                with self.assertRaisesRegex(ValueError, "stage statuses contract unavailable"):
+                    hud.company_queue_projection(self.envelope)
+                self.assertEqual(json.dumps(self.envelope, sort_keys=True), before)
+
     def test_unknown_version_and_unmapped_status_are_not_inferred(self):
         cases = [("api_version", "future-version"), ("scope", "personal"), ("ordering", None),
                  ("contract_ready", False), ("api_ready", "true")]
@@ -429,6 +510,9 @@ class CompanyQueueProjectionTests(unittest.TestCase):
 
     def test_current_bridge_only_consumes_an_explicit_envelope(self):
         context = {"state": "parent_unbound"}
+        self.envelope["result"].update(api_version="queue/v1", scope="queue")
+        for item in self.envelope["result"]["items"]:
+            item["classification"] = None
         for payload in (self.envelope, self.envelope["result"]):
             with self.subTest(cli_result_unwrapped="api_version" in payload), \
                     patch.object(hud, "bound_parent", return_value=context), \
@@ -436,11 +520,73 @@ class CompanyQueueProjectionTests(unittest.TestCase):
                     patch.object(hud.subprocess, "run", return_value=SimpleNamespace(
                         stdout=json.dumps(payload))) as read_cli:
                 result = hud.current_task({})
-            self.assertEqual(result["view"], "company")
+            self.assertEqual(result["view"], "unified")
             self.assertEqual(read_cli.call_count, 1)
-            self.assertEqual(read_cli.call_args.args[0][1:3], ["company-list", "--all"])
+            self.assertEqual(read_cli.call_args.args[0][1:], ["queue-list", "--all", "--json"])
             self.assertTrue(read_cli.call_args.args[0][0].endswith("vibe-request-queue"))
-            self.assertFalse(result["company_api"]["api_ready"])
+            self.assertFalse(result["queue_api"]["api_ready"])
+            self.assertEqual(result["queue_api"]["operation"], "queue-list")
+
+
+class UnifiedQueueProjectionTests(unittest.TestCase):
+    def setUp(self):
+        self.items = [
+            {"id": 2, "title": "업무 메타 없는 업무", "classification": "work", "metadata_present": False,
+             "business_status": None, "business_workflow": None, "business_current_stage": None,
+             "execution_status": "running", "phase": "implement", "owner": {"tool": "codex", "conversation_id": "original"},
+             "source": {"kind": "request"}, "version": "v2", "display_depth": 0, "parent_queue_id": None},
+            {"id": 6, "title": "업무 메타 있는 개인", "classification": "personal", "metadata_present": True,
+             "business_status": "condition_wait", "execution_status": "queued", "phase": None,
+             "business_workflow": {"stages": [{"id": "intake", "label": "접수"}, {"id": "local_verify", "label": "검증"}]},
+             "business_current_stage": {"id": "local_verify"},
+             "business_stage_statuses": [{"id": "intake", "status": "completed"}]},
+            {"id": 1, "title": "분류 미설정", "classification": None, "metadata_present": False,
+             "business_status": None, "business_workflow": None, "business_current_stage": None,
+             "parent_queue_id": 6, "parent_title": "업무 메타 있는 개인", "display_depth": 1,
+             "display_parent_queue_id": 6, "display_parent_hidden": False,
+             "ancestor_context": [{"id": 6, "title": "업무 메타 있는 개인", "visible": True}]},
+        ]
+        self.envelope = {"ok": True, "result": {"api_version": "queue/v1", "scope": "queue", "api_ready": False,
+                                                "items": self.items, "ordering": {"mode": "hierarchy_preorder"},
+                                                "include_history": False}}
+
+    def test_mixed_single_source_metadata_and_execution_remain_independent(self):
+        # SCN-ALL-PROJECTION-01: 분류와 무관한 선택 메타와 서버 원값을 보존한다.
+        before = json.dumps(self.envelope, sort_keys=True)
+        result = hud.queue_projection(self.envelope)
+        self.assertEqual([row["id"] for row in result["records"]], [2, 6, 1])
+        self.assertEqual([row["classification"] for row in result["records"]], ["work", "personal", None])
+        self.assertEqual((result["view"], result["read_only"], result["binding"]), ("unified", True, None))
+        self.assertEqual(result["ordering"], self.envelope["result"]["ordering"])
+        for row, item in zip(result["records"], self.items):
+            for key, value in item.items():
+                self.assertEqual(row[key], value)
+        general, business, unset = result["records"]
+        for row in (general, unset):
+            self.assertEqual((row["state"], row["stage"], row["business_status_label"], row["workflow_flow"]), (None, None, None, []))
+        self.assertEqual((general["execution_status"], general["phase"]), ("running", "implement"))
+        self.assertEqual((business["state"], business["stage"]), ("조건 대기", "local_verify"))
+        self.assertEqual(business["workflow_flow"], [{"id": "intake", "label": "접수", "state": "completed"},
+                                                    {"id": "local_verify", "label": "검증", "state": "current"}])
+        self.assertEqual(json.dumps(self.envelope, sort_keys=True), before)
+
+    def test_general_only_and_empty_are_observed_without_business_inference(self):
+        for items, expected_ids in [([self.items[0], self.items[2]], [2, 1]), ([], [])]:
+            with self.subTest(ids=expected_ids):
+                self.envelope["result"]["items"] = items
+                result = hud.queue_projection(self.envelope)
+                self.assertEqual(result["state"], "observed")
+                self.assertEqual([row["id"] for row in result["records"]], expected_ids)
+                self.assertEqual(result["total"], len(expected_ids))
+                self.assertFalse(result["queue_api"]["api_ready"])
+
+    def test_wrong_version_or_scope_is_rejected_without_company_fallback(self):
+        for key, value in [("api_version", "company-queue/v1"), ("api_version", "queue/v2"), ("scope", "company")]:
+            with self.subTest(key=key, value=value):
+                invalid = json.loads(json.dumps(self.envelope))
+                invalid["result"][key] = value
+                with self.assertRaisesRegex(ValueError, "version or scope unavailable"):
+                    hud.queue_projection(invalid)
 
 
 class IdentityTests(unittest.TestCase):

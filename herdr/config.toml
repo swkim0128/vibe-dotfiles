@@ -52,19 +52,15 @@ description = "확인 필요 문서와 Markdown 본문"
 
 [[keys.command]]
 key = "prefix+i"
-type = "popup"
-command = 'bash "$HOME/.config/herdr/bar-control.sh"'
-width = "40%"
-height = "25%"
-description = "TUI 재시작·닫기"
+type = "plugin_action"
+command = "vibe.top-alert.toggle-bar"
+description = "하단 상태 TUI 열기·닫기"
 
 [[keys.command]]
 key = "prefix+ㅑ"
-type = "popup"
-command = 'bash "$HOME/.config/herdr/bar-control.sh"'
-width = "40%"
-height = "25%"
-description = "TUI 재시작·닫기"
+type = "plugin_action"
+command = "vibe.top-alert.toggle-bar"
+description = "하단 상태 TUI 열기·닫기"
 
 [experimental]
 switch_ascii_input_source_in_prefix = true
@@ -82,18 +78,15 @@ tab_bar_right = [
 
 [ui.sidebar.agents]
 rows = [
-  ["$sidebar_role"],
+  ["state_icon", "tab"],
   ["$project_name"],
-  ["$sidebar_task"],
-  ["state_icon", "agent", "state_text"],
-  ["workspace", "tab", "pane"],
-  ["$hud"],
 ]
 
 [ui.sidebar.spaces]
+row_gap = 1
 rows = [
   ["workspace"],
-  ["branch", "git_status"],
+  ["state_icon", "$agent_counts"],
 ]
 
 [ui.toast]
@@ -105,3 +98,6 @@ enabled = false
 [theme]
 name = "catppuccin"
 auto_switch = false
+
+[theme.custom]
+sidebar_bg = "#24273a"

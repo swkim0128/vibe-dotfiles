@@ -1,0 +1,515 @@
+diff --git a/src/client/shell/agent_sidebar.rs b/src/client/shell/agent_sidebar.rs
+index e43ab8c..bb397f1 100644
+--- a/src/client/shell/agent_sidebar.rs
++++ b/src/client/shell/agent_sidebar.rs
+@@ -97,14 +97,7 @@ pub(super) fn render_agent_panel_header(
+     if area.height == 0 {
+         return false;
+     }
+-    put_text(
+-        buffer,
+-        area.x,
+-        area.y,
+-        area.width,
+-        &"─".repeat(area.width as usize),
+-        Style::default().fg(config.palette.surface_dim),
+-    );
++    super::render::render_sidebar_rule(buffer, Rect::new(area.x, area.y, area.width, 1), &config.palette);
+     if area.height < 2 {
+         return false;
+     }
+@@ -194,11 +187,8 @@ pub(super) fn render_agent_list<T>(
+         .iter()
+         .enumerate()
+         .map(|(index, _)| {
+-            if index + 1 < rows.len() {
+-                config.agents.row_gap
+-            } else {
+-                0
+-            }
++            super::scroll::sidebar_item_gap(row_heights[index], body.height,
++                                           config.agents.row_gap, index + 1 < rows.len())
+         })
+         .collect::<Vec<_>>();
+     let metrics =
+@@ -218,13 +208,11 @@ pub(super) fn render_agent_list<T>(
+         }
+         let rect = Rect::new(body.x, y, content_width, height);
+         render_row(buffer, rect, row, hits);
+-        y = y
+-            .saturating_add(height)
+-            .saturating_add(if index + 1 < rows.len() {
+-                config.agents.row_gap
+-            } else {
+-                0
+-            });
++        let line_y = y.saturating_add(height);
++        if gaps[index] > config.agents.row_gap && line_y < body.bottom() {
++            super::render::render_sidebar_rule(buffer, Rect::new(body.x, line_y, content_width, 1), &config.palette);
++        }
++        y = y.saturating_add(height).saturating_add(gaps[index]);
+     }
+ 
+     if show_scrollbar {
+diff --git a/src/client/shell/endpoint_agents.rs b/src/client/shell/endpoint_agents.rs
+index b56b41f..879e0b3 100644
+--- a/src/client/shell/endpoint_agents.rs
++++ b/src/client/shell/endpoint_agents.rs
+@@ -108,10 +108,9 @@ impl ClientShellState {
+             .iter()
+             .map(|row| row.agent.rows.len().max(1).min(u16::MAX as usize) as u16)
+             .collect::<Vec<_>>();
+-        let mut gaps = vec![self.config.agents.row_gap; rows.len()];
+-        if let Some(last) = gaps.last_mut() {
+-            *last = 0;
+-        }
++        let gaps = heights.iter().enumerate().map(|(index, height)|
++            super::scroll::sidebar_item_gap(*height, body_height, self.config.agents.row_gap, index + 1 < rows.len()))
++            .collect::<Vec<_>>();
+         self.agent_scroll = super::scroll::list_scroll_start_to_reveal(
+             &heights,
+             &gaps,
+diff --git a/src/client/shell/endpoint_sidebar.rs b/src/client/shell/endpoint_sidebar.rs
+index 9698248..32f3ba5 100644
+--- a/src/client/shell/endpoint_sidebar.rs
++++ b/src/client/shell/endpoint_sidebar.rs
+@@ -292,21 +292,12 @@ pub(super) fn render_expanded(
+             );
+         }
+     }
+-    let body = Rect::new(
+-        workspace_area.x,
+-        workspace_area.y.saturating_add(WORKSPACE_HEADER_ROWS),
+-        workspace_area.width,
+-        workspace_area
+-            .height
+-            .saturating_sub(WORKSPACE_HEADER_ROWS + 1),
+-    );
+-    hits.workspace_body = body;
+     let row_heights = rows
+         .iter()
+         .map(|row| match row {
+             Row::Endpoint(_) => 1,
+-            Row::Workspace { endpoint, entry } => {
+-                let endpoint = &state.endpoints[*endpoint];
++            Row::Workspace { endpoint: endpoint_index, entry } => {
++                let endpoint = &state.endpoints[*endpoint_index];
+                 let collapsed_groups = collapsed_groups_for_endpoint(state, &endpoint.endpoint_id)
+                     .unwrap_or(&empty_collapsed_groups);
+                 endpoint
+@@ -334,6 +325,11 @@ pub(super) fn render_expanded(
+             }
+         })
+         .collect::<Vec<_>>();
++    let available = workspace_area.height.saturating_sub(WORKSPACE_HEADER_ROWS + 1);
++    let footer_divider = u16::from(available > row_heights.iter().copied().max().unwrap_or(1));
++    let body = Rect::new(workspace_area.x, workspace_area.y.saturating_add(WORKSPACE_HEADER_ROWS),
++                         workspace_area.width, available.saturating_sub(footer_divider));
++    hits.workspace_body = body;
+     let gaps = rows
+         .iter()
+         .enumerate()
+@@ -344,7 +340,8 @@ pub(super) fn render_expanded(
+                     endpoint: next_endpoint,
+                     entry,
+                 }),
+-            ) if endpoint == next_endpoint => u16::from(!entry.indented) * config.spaces.row_gap,
++            ) if endpoint == next_endpoint => super::scroll::sidebar_item_gap(row_heights[index], body.height,
++                u16::from(!entry.indented) * config.spaces.row_gap, true),
+             _ => 0,
+         })
+         .collect::<Vec<_>>();
+@@ -432,8 +429,8 @@ pub(super) fn render_expanded(
+                     .saturating_add(1)
+                     .saturating_add(gaps.get(row_index).copied().unwrap_or(0));
+             }
+-            Row::Workspace { endpoint, entry } => {
+-                let endpoint = &state.endpoints[*endpoint];
++            Row::Workspace { endpoint: endpoint_index, entry } => {
++                let endpoint = &state.endpoints[*endpoint_index];
+                 let Some(snapshot) = endpoint.snapshot.as_deref() else {
+                     continue;
+                 };
+@@ -504,6 +501,15 @@ pub(super) fn render_expanded(
+                     indented: entry.indented,
+                     group_toggle,
+                 });
++                let blank_gap = match rows.get(row_index + 1) {
++                    Some(Row::Workspace { endpoint: next_endpoint, entry }) if *next_endpoint == *endpoint_index =>
++                        u16::from(!entry.indented) * config.spaces.row_gap,
++                    _ => 0,
++                };
++                let line_y = y.saturating_add(height);
++                if gaps[row_index] > blank_gap && line_y < body.bottom() {
++                    super::render::render_sidebar_rule(buffer, Rect::new(body.x, line_y, content_width, 1), palette);
++                }
+                 y = y
+                     .saturating_add(height)
+                     .saturating_add(gaps.get(row_index).copied().unwrap_or(0));
+@@ -517,6 +523,9 @@ pub(super) fn render_expanded(
+     }
+ 
+     let footer_y = workspace_area.bottom().saturating_sub(1);
++    if footer_divider > 0 {
++        super::render::render_sidebar_rule(buffer, Rect::new(workspace_area.x, footer_y.saturating_sub(1), workspace_area.width, 1), palette);
++    }
+     if config.mouse_capture {
+         let label = format!(" new · {}", active_endpoint_label(state));
+         hits.new_workspace = Rect::new(
+diff --git a/src/client/shell/render.rs b/src/client/shell/render.rs
+index 248216c..064f651 100644
+--- a/src/client/shell/render.rs
++++ b/src/client/shell/render.rs
+@@ -18,12 +18,28 @@ pub(in crate::client::shell) fn render_sidebar_background(
+     area: Rect,
+     palette: &Palette,
+ ) {
++    if area.is_empty() {
++        return;
++    }
+     buffer.set_style(area, Style::default().bg(palette.sidebar_bg));
+     let separator_x = area.right().saturating_sub(1);
+     for y in area.y..area.bottom() {
+         if let Some(cell) = buffer.cell_mut((separator_x, y)) {
+             cell.set_symbol("│");
+-            cell.set_style(Style::default().fg(palette.surface_dim));
++            cell.set_style(Style::default().fg(palette.overlay1));
++        }
++    }
++}
++
++pub(in crate::client::shell) fn render_sidebar_rule(buffer: &mut Buffer, area: Rect, palette: &Palette) {
++    if area.is_empty() {
++        return;
++    }
++    put_text(buffer, area.x, area.y, area.width, &"─".repeat(area.width as usize),
++             Style::default().fg(palette.overlay1).bg(palette.sidebar_bg));
++    if let Some(cell) = buffer.cell_mut((area.right(), area.y)) {
++        if cell.symbol() == "│" {
++            cell.set_symbol("┤");
+         }
+     }
+ }
+diff --git a/src/client/shell/scroll.rs b/src/client/shell/scroll.rs
+index 4ff507d..14831d6 100644
+--- a/src/client/shell/scroll.rs
++++ b/src/client/shell/scroll.rs
+@@ -2,6 +2,14 @@ use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+ 
+ use super::Palette;
+ 
++pub(super) fn sidebar_item_gap(height: u16, body_height: u16, blank_gap: u16, has_next: bool) -> u16 {
++    if has_next {
++        blank_gap.saturating_add(u16::from(body_height > height.max(1)))
++    } else {
++        0
++    }
++}
++
+ pub(super) fn list_scroll_metrics(
+     row_heights: &[u16],
+     gaps_after: &[u16],
+@@ -103,6 +111,20 @@ pub(super) fn render_list_scrollbar(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn sidebar_item_rules_share_gap_and_reveal_geometry() {
++        assert_eq!(sidebar_item_gap(2, 8, 0, true), 1);
++        assert_eq!(sidebar_item_gap(2, 8, 1, true), 2);
++        assert_eq!(sidebar_item_gap(2, 8, 1, false), 0);
++        assert_eq!(sidebar_item_gap(2, 2, 0, true), 0);
++        let heights = [2, 3, 2];
++        let gaps = [2, 2, 0];
++        let start = list_scroll_start_to_reveal(&heights, &gaps, 7, 0, 2);
++        let metrics = list_scroll_metrics(&heights, &gaps, 7, start);
++        assert!(start + metrics.viewport_rows > 2);
++        assert_eq!(metrics.offset_from_bottom, 0);
++    }
++
+     #[test]
+     fn list_metrics_preserve_variable_rows_and_caller_owned_gap_policy() {
+         let top = list_scroll_metrics(&[1, 3, 2], &[1, 1, 0], 5, 0);
+diff --git a/src/client/shell/sidebar.rs b/src/client/shell/sidebar.rs
+index 46c3a1a..5b0d0dd 100644
+--- a/src/client/shell/sidebar.rs
++++ b/src/client/shell/sidebar.rs
+@@ -227,15 +227,6 @@ pub(crate) fn render_sidebar(
+     );
+ 
+     let entries = workspace_entries(snapshot, state.collapsed_groups);
+-    let body = Rect::new(
+-        workspace_area.x,
+-        workspace_area.y.saturating_add(WORKSPACE_HEADER_ROWS),
+-        workspace_area.width,
+-        workspace_area
+-            .height
+-            .saturating_sub(WORKSPACE_HEADER_ROWS + 1),
+-    );
+-    hits.workspace_body = body;
+     let row_heights = entries
+         .iter()
+         .map(|entry| {
+@@ -256,13 +247,19 @@ pub(crate) fn render_sidebar(
+                 .unwrap_or(1)
+         })
+         .collect::<Vec<_>>();
++    let available = workspace_area.height.saturating_sub(WORKSPACE_HEADER_ROWS + 1);
++    let footer_divider = u16::from(available > row_heights.iter().copied().max().unwrap_or(1));
++    let body = Rect::new(workspace_area.x, workspace_area.y.saturating_add(WORKSPACE_HEADER_ROWS),
++                         workspace_area.width, available.saturating_sub(footer_divider));
++    hits.workspace_body = body;
+     let gaps = entries
+         .iter()
+         .enumerate()
+         .map(|(index, _)| {
+             entries
+                 .get(index + 1)
+-                .map_or(0, |next| u16::from(!next.indented) * config.spaces.row_gap)
++                .map_or(0, |next| super::scroll::sidebar_item_gap(row_heights[index], body.height,
++                    u16::from(!next.indented) * config.spaces.row_gap, true))
+         })
+         .collect::<Vec<_>>();
+     let mut metrics = super::scroll::list_scroll_metrics(
+@@ -349,10 +346,14 @@ pub(crate) fn render_sidebar(
+             indented: entry.indented,
+             group_toggle,
+         });
+-        let gap = entries
+-            .get(entry_position + 1)
++        let gap = gaps[entry_position];
++        let blank_gap = entries.get(entry_position + 1)
+             .map_or(0, |next| u16::from(!next.indented) * config.spaces.row_gap);
+-        y = y.saturating_add(row_height + gap);
++        let line_y = y.saturating_add(row_height);
++        if gap > blank_gap && line_y < body.bottom() {
++            render_sidebar_rule(buffer, Rect::new(body.x, line_y, content_width, 1), palette);
++        }
++        y = y.saturating_add(row_height).saturating_add(gap);
+     }
+ 
+     if show_scrollbar {
+@@ -362,8 +363,7 @@ pub(crate) fn render_sidebar(
+     }
+ 
+     if let Some(row) = state.workspace_drop_indicator_row.filter(|row| {
+-        *row >= workspace_area.y.saturating_add(1)
+-            && *row < workspace_area.bottom().saturating_sub(1)
++        *row >= body.y && *row < body.bottom()
+     }) {
+         put_text(
+             buffer,
+@@ -376,6 +376,9 @@ pub(crate) fn render_sidebar(
+     }
+ 
+     let footer_y = workspace_area.bottom().saturating_sub(1);
++    if footer_divider > 0 {
++        render_sidebar_rule(buffer, Rect::new(workspace_area.x, footer_y.saturating_sub(1), workspace_area.width, 1), palette);
++    }
+     if config.mouse_capture {
+         hits.new_workspace = Rect::new(
+             workspace_area.x,
+diff --git a/src/client/shell/tests/chrome_context.rs b/src/client/shell/tests/chrome_context.rs
+index 1ef9879..a99d779 100644
+--- a/src/client/shell/tests/chrome_context.rs
++++ b/src/client/shell/tests/chrome_context.rs
+@@ -1,5 +1,68 @@
+ use super::*;
+ 
++#[test]
++fn sidebar_agent_rules_exclude_click_targets_and_scrollbar() {
++    for width in [4, 18] {
++        for blank_gap in [0, 1] {
++            let mut config = ClientShellConfig::from_config(&Config::default());
++            config.agents.row_gap = blank_gap;
++            let area = Rect::new(0, 0, width, 12);
++            let mut buffer = Buffer::empty(area);
++            let mut hits = ShellHitMap::default();
++            let mut scroll = 0;
++            super::super::agent_sidebar::render_agent_list(
++                &mut buffer, area, &[2usize, 3], None, &config, &mut scroll,
++                &mut hits, |height| *height,
++                |_, rect, height, hits| hits.agents.push((rect, height.to_string())),
++            );
++            assert_eq!(hits.agents.len(), 2);
++            let line_y = hits.agents[0].0.bottom();
++            assert_eq!(hits.agents[1].0.y, line_y + 1 + blank_gap);
++            assert_eq!(buffer[(0, line_y)].symbol(), "─");
++            assert_eq!(buffer[(0, line_y)].fg, config.palette.overlay1);
++            assert!(hits.agents.iter().all(|(rect, _)| !rect.contains((0, line_y).into())));
++            assert!(hits.agents[1].0.bottom() <= hits.agent_body.bottom());
++        }
++    }
++}
++
++#[test]
++fn sidebar_space_rules_preserve_new_button_and_narrow_rows() {
++    for height in [8, 12, 30] {
++        let mut config = ClientShellConfig::from_config(&Config::default());
++        config.palette.sidebar_bg = ratatui::style::Color::Rgb(36, 39, 58);
++        let mut state = ClientShellState::new(config);
++        let mut data = snapshot();
++        let mut second = data.workspaces[0].clone();
++        second.workspace_id = "ws_2".into();
++        second.number = 2;
++        second.focused = false;
++        data.workspaces.push(second);
++        state.set_snapshot(Box::new(data));
++        state.set_pane_surface(surface());
++        state.sidebar_width = 18;
++        let frame = state.compose(80, height).expect("narrow sidebar");
++        let buffer = frame.to_ratatui_buffer().expect("sidebar buffer");
++        let divider = state.hits.sidebar_divider;
++        assert_eq!(divider.width, 1);
++        for y in divider.y..divider.bottom() {
++            let cell = &buffer[(divider.x, y)];
++            assert!(matches!(cell.symbol(), "│" | "┤"));
++            assert_eq!(cell.fg, state.config.palette.overlay1);
++            assert_eq!(cell.bg, state.config.palette.sidebar_bg);
++        }
++        assert!(state.hits.workspaces.iter().all(|hit| hit.rect.right() <= divider.x));
++        assert!(state.hits.workspace_body.bottom() <= state.hits.new_workspace.y);
++        assert!(state.hits.workspaces.iter().all(|hit| hit.rect.bottom() <= state.hits.workspace_body.bottom()));
++        if state.hits.workspaces.len() == 2 {
++            let line_y = state.hits.workspaces[0].rect.bottom();
++            assert_eq!(buffer[(state.hits.workspace_body.x, line_y)].symbol(), "─");
++            assert_eq!(buffer[(state.hits.workspace_body.x, line_y)].fg, state.config.palette.overlay1);
++            assert!(state.hits.workspaces.iter().all(|hit| !hit.rect.contains((hit.rect.x, line_y).into())));
++        }
++    }
++}
++
+ #[test]
+ fn tab_overflow_controls_scroll_the_client_owned_tab_bar() {
+     let mut snapshot = snapshot();
+diff --git a/src/client/shell/tests/endpoints.rs b/src/client/shell/tests/endpoints.rs
+index c0a7e52..786ea94 100644
+--- a/src/client/shell/tests/endpoints.rs
++++ b/src/client/shell/tests/endpoints.rs
+@@ -1147,7 +1147,7 @@ fn expanded_machine_sidebar_applies_space_row_gap_within_each_machine() {
+     assert_eq!(local_workspaces.len(), 2);
+     assert_eq!(
+         local_workspaces[1].rect.y,
+-        local_workspaces[0].rect.bottom() + 1
++        local_workspaces[0].rect.bottom() + 2
+     );
+ 
+     let local_machine = state
+@@ -1175,15 +1175,15 @@ fn expanded_machine_sidebar_applies_space_row_gap_within_each_machine() {
+     assert_eq!(remote_workspaces[0].rect.y, remote_machine.rect.bottom());
+     assert_eq!(
+         remote_workspaces[1].rect.y,
+-        remote_workspaces[0].rect.bottom()
++        remote_workspaces[0].rect.bottom() + 1
+     );
+     assert_eq!(
+         remote_workspaces[2].rect.y,
+-        remote_workspaces[1].rect.bottom() + 1
++        remote_workspaces[1].rect.bottom() + 2
+     );
+ 
+     state.workspace_scroll = usize::MAX;
+-    state.compose(100, 18).expect("scrolled endpoint frame");
++    state.compose(100, 26).expect("scrolled endpoint frame");
+     let metrics = state
+         .hits
+         .workspace_scroll_metrics
+@@ -1199,7 +1199,7 @@ fn expanded_machine_sidebar_applies_space_row_gap_within_each_machine() {
+         .collect::<Vec<_>>();
+     assert_eq!(visible_remote.len(), 3);
+     let gap_y = visible_remote[1].rect.bottom();
+-    assert_eq!(visible_remote[2].rect.y, gap_y + 1);
++    assert_eq!(visible_remote[2].rect.y, gap_y + 2);
+     assert!(visible_remote[2].rect.bottom() <= state.hits.workspace_body.bottom());
+     assert!(state
+         .hits
+diff --git a/src/client/shell/tests/popup_focus_projection.rs b/src/client/shell/tests/popup_focus_projection.rs
+index c9f0227..f33ea8a 100644
+--- a/src/client/shell/tests/popup_focus_projection.rs
++++ b/src/client/shell/tests/popup_focus_projection.rs
+@@ -957,7 +957,7 @@ fn sidebar_scrollbars_use_proportional_shared_geometry_and_drag() {
+     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+     state.set_snapshot(Box::new(projected));
+     state.set_pane_surface(surface());
+-    state.compose(106, 20).expect("overflowing sidebars");
++    state.compose(106, 30).expect("overflowing sidebars");
+ 
+     for agent in [false, true] {
+         let (track, metrics) = if agent {
+diff --git a/tests/client_mode.rs b/tests/client_mode.rs
+index 8843edc..3e874dd 100644
+--- a/tests/client_mode.rs
++++ b/tests/client_mode.rs
+@@ -837,6 +837,72 @@ fn sidebar_row_click_tracks_restored_workspace_count() {
+     }
+ }
+ 
++#[test]
++fn sidebar_dividers_pty_preserve_clicks_and_narrow_new_button() {
++    let _lock = test_lock();
++    let base = unique_test_dir();
++    let config_home = base.join("config");
++    let runtime_dir = base.join("runtime");
++    let api_socket = runtime_dir.join("herdr.sock");
++    let client_socket = runtime_dir.join("herdr-client.sock");
++    let server = spawn_server_with_config(
++        &config_home, &runtime_dir, &api_socket, &client_socket,
++        "onboarding = false\n[terminal]\ndefault_shell = \"/bin/sh\"\n[ui]\nsidebar_width = 18\n[ui.sidebar.spaces]\nrow_gap = 1\nrows = [[\"workspace\"], [\"state_icon\", \"state_text\"]]\n",
++    );
++    wait_for_socket(&api_socket, Duration::from_secs(10));
++    wait_for_socket(&client_socket, Duration::from_secs(10));
++    let request = |method: &str, params: Value| {
++        send_json_request(&api_socket, &serde_json::json!({"id":"sidebar-pty", "method":method, "params":params}).to_string())
++    };
++    let mut ids = Vec::new();
++    for label in ["divider-a", "divider-b"] {
++        let result = request("workspace.create", serde_json::json!({"cwd":base, "focus":true, "label":label}));
++        ids.push(result["result"]["workspace"]["workspace_id"].as_str().expect("created workspace id").to_owned());
++    }
++    let mut client = spawn_client_process(&config_home, &runtime_dir, &api_socket);
++    let master = client._master.as_ref().expect("client PTY");
++    let output = spawn_pty_drain(master.try_clone_reader().unwrap());
++    let mut writer = master.take_writer().unwrap();
++    let screen = || terminal_screen::text(read_output(&output).as_bytes(), 80, 24);
++    assert!(wait_until(Duration::from_secs(8), Duration::from_millis(25), || screen().contains("divider-a") && screen().contains("divider-b")), "{}", screen());
++    thread::sleep(Duration::from_millis(300));
++    let frame = screen();
++    let lines = frame.lines().collect::<Vec<_>>();
++    let a = lines.iter().position(|line| line.contains("divider-a")).unwrap();
++    let b = lines.iter().position(|line| line.contains("divider-b")).unwrap();
++    assert_eq!(b, a + 4, "two content rows, rule and blank gap: {frame}");
++    assert!(lines[a + 2].starts_with('─'), "{frame}");
++    writer.write_all(format!("\x1b[<0;7;{}M\x1b[<0;7;{}m", a + 3, a + 3).as_bytes()).unwrap();
++    writer.flush().unwrap();
++    thread::sleep(Duration::from_millis(100));
++    let panes = request("pane.list", serde_json::json!({}));
++    assert!(panes["result"]["panes"].as_array().unwrap().iter().any(|pane| pane["focused"] == true && pane["workspace_id"] == ids[1]));
++    writer.write_all(&sidebar_row_click(&frame, "divider-a")).unwrap();
++    writer.flush().unwrap();
++    assert!(wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
++        request("pane.list", serde_json::json!({}))["result"]["panes"].as_array().unwrap().iter().any(|pane| pane["focused"] == true && pane["workspace_id"] == ids[0])
++    }));
++    let watermark = output_len(&output);
++    master.resize(PtySize { rows:20, cols:64, pixel_width:0, pixel_height:0 }).unwrap();
++    assert!(wait_until(Duration::from_secs(5), Duration::from_millis(25), || output_len(&output) > watermark && terminal_screen::text(read_output(&output).as_bytes(), 64, 20).contains(" new")), "{}", terminal_screen::text(read_output(&output).as_bytes(), 64, 20));
++    // Reconstruct the complete stream, including the terminal resize sequence.
++    let narrow = terminal_screen::text(read_output(&output).as_bytes(), 64, 20);
++    let new_row = narrow.lines().position(|line| line.contains(" new")).expect("new button in narrow PTY") + 1;
++    let before_new = request("workspace.list", serde_json::json!({}))["result"]["workspaces"].as_array().unwrap().len();
++    writer.write_all(format!("\x1b[<0;3;{new_row}M\x1b[<0;3;{new_row}m").as_bytes()).unwrap();
++    writer.flush().unwrap();
++    assert!(wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
++        read_output(&output).contains("New workspace") || request("workspace.list", serde_json::json!({}))["result"]["workspaces"].as_array().unwrap().len() > before_new
++    }), "new action should open its overlay or create a workspace");
++    writer.write_all(b"\x1b\x02q").unwrap();
++    writer.flush().unwrap();
++    drop(writer);
++    let _ = drain_until_client_exits(&mut client, &output, output_len(&output));
++    assert!(ping_socket(&api_socket).contains("pong"));
++    drop(client);
++    cleanup_spawned_herdr(server, base);
++}
++
+ /// Spawns a server + real thin client under a PTY and waits until the client
+ /// has attached and rendered a frame. Returns the pieces plus a shared buffer
+ /// that keeps accumulating PTY output (including teardown) on a background

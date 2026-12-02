@@ -6,17 +6,19 @@
   "battery": "32",
   "hint": "2",
   "queue": {
-    "heading": "회사 업무 큐",
+    "heading": "작업 큐",
     "max_rows": 6,
     "columns": {
-      "title_max": 25,
+      "context": false,
+      "title_max": 42,
       "state": 9,
+      "classification": 6,
       "importance": 6,
       "parent": 24,
       "labels": ["요청번호·제목", "업무 상태", "중요도", "직접 부모", "단계 흐름"]
     },
     "colors": {"heading": "1;36", "selected": "7", "current": "1;36", "completed": "32", "pending": "33", "failed": "1;31", "neutral": "90", "detail": "0"},
-    "stage_labels": {"intake": "접", "requirements": "요", "plan": "계", "test_design": "설", "implement": "구", "local_verify": "검", "deploy_prepare": "준", "deploy": "배", "request_review": "검토", "requester_confirm": "확"},
+    "stage_labels": {},
     "detail_sections": ["identity", "workflow", "current_stage", "user_report", "connection"]
   },
   "actions": {

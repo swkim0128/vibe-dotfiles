@@ -238,12 +238,13 @@ def workspace_panes(cfg, identity):
 
 
 
-def ensure_workspace(cfg, name, path, reuse_verified_anchor=False):
+def ensure_workspace(cfg, name, path, verified_aliases=()):
     # Per-session mapping prevents duplicate creation and detects an uncertain prior create.
     state = Path(runtime_paths()["state_dir"])
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     context_keys = definitions()["providers"][cfg["multiplexer"]]["context_keys"]
     scope = cfg["herdr_session"] if not cfg["herdr_context"] else os.environ.get(context_keys["scope"], "current-context")
+    labels = (name, *verified_aliases)
     key = json.dumps([scope, name, str(path)])
     with (state / "herdr-workspaces.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -252,28 +253,33 @@ def ensure_workspace(cfg, name, path, reuse_verified_anchor=False):
         if not isinstance(saved, dict):
             raise ValueError("Herdr 로컬 연결 기록의 형식이 다릅니다. 파일을 보존하고 workspace list로 확인하세요")
         live = workspaces(cfg)
-        labeled = [workspace for workspace in live if workspace.get("label") == name]
-        if reuse_verified_anchor and len(labeled) > 1:
-            raise unsupported(cfg, "CLI 실행 workspace 이름이 중복됩니다")
-        record = saved.get(key, {})
-        existing = next((w for w in live if isinstance(record, dict) and w["workspace_id"] == record.get("workspace_id")), None)
-        if existing:
+        labeled = [workspace for workspace in live if workspace.get("label") in labels]
+        if verified_aliases and len(labeled) > 1:
+            raise unsupported(cfg, f"{name} workspace 이름 또는 호환 이름이 중복됩니다")
+        for label in labels:
+            record = saved.get(json.dumps([scope, label, str(path)]), {})
+            existing = next((w for w in live if isinstance(record, dict) and w["workspace_id"] == record.get("workspace_id")), None)
+            terminal_id = record.get("terminal_id") if isinstance(record, dict) else None
+            if not existing or not isinstance(terminal_id, str) or not terminal_id:
+                continue
             # terminal_id is an API-issued generation anchor. w1 alone can be reused
             # after a server restart, so ID, label, original cwd and anchor must agree.
             panes = workspace_panes(cfg, existing["workspace_id"])
-            anchor = next((p for p in panes if p.get("terminal_id") == record.get("terminal_id")), None)
-            if anchor and existing.get("label") == name and anchor.get("cwd") == str(path):
+            anchor = next((p for p in panes if p.get("terminal_id") == terminal_id), None)
+            if anchor and existing.get("label") in labels and anchor.get("cwd") == str(path):
                 return existing["workspace_id"], False
             if anchor:
                 raise unsupported(cfg, "기존 workspace의 이름 또는 cwd가 바뀌어 재사용하지 않았습니다")
         collision = labeled[0] if labeled else None
         if collision:
-            if reuse_verified_anchor:
+            if verified_aliases:
                 # Named-session and in-pane selectors can identify the same live server.
                 anchors = {pane.get("terminal_id") for pane in workspace_panes(cfg, collision["workspace_id"])
                            if pane.get("cwd") == str(path) and pane.get("terminal_id")}
                 for entry_key, entry in saved.items():
-                    if (isinstance(entry, dict) and json.loads(entry_key)[1:] == [name, str(path)]
+                    saved_key = json.loads(entry_key)
+                    if (isinstance(entry, dict) and isinstance(saved_key, list) and len(saved_key) == 3
+                            and saved_key[1] in labels and saved_key[2] == str(path)
                             and entry.get("workspace_id") == collision["workspace_id"]
                             and entry.get("terminal_id") in anchors):
                         return collision["workspace_id"], False
@@ -428,6 +434,76 @@ def await_execution_shell(cfg, workspace, expected, path):
         time.sleep(0.1)
 
 
+def repair_execution_workspace(cfg, workspace, missing_terminal, witness_pane, witness_terminal, witness_cwd):
+    provider = definitions()["providers"][cfg["multiplexer"]]
+    if cfg["multiplexer"] != "herdr" or not cfg["herdr_context"]:
+        raise unsupported(cfg, "복구는 현재 Herdr 문맥에서만 지원합니다")
+    path = Path.home().resolve()
+    peek_context(cfg, path, execution=True)
+    scope = os.environ[provider["context_keys"]["scope"]]
+    socket = Path(scope)
+    generation = socket.stat()
+    if not socket.is_socket() or generation.st_uid != os.getuid():
+        raise unsupported(cfg, "복구 소켓의 종류·소유자를 확인하지 못했습니다")
+    state = Path(runtime_paths()["state_dir"])
+    labels = ("명령 실행", "CLI 실행")
+    with (state / "herdr-exec.lock").open("a") as execution_lock, (state / "herdr-workspaces.lock").open("a") as mapping_lock:
+        fcntl.flock(execution_lock, fcntl.LOCK_EX)
+        fcntl.flock(mapping_lock, fcntl.LOCK_EX)
+        file = state / "herdr-workspaces.json"
+        saved = json.loads(file.read_text())
+        if not isinstance(saved, dict):
+            raise unsupported(cfg, "저장 연결 기록의 형식이 다릅니다")
+        records = [saved[key] for label in labels
+                   if (key := json.dumps([scope, label, str(path)])) in saved]
+        if not records or any(not isinstance(record, dict) or record.get("workspace_id") != workspace
+                              or record.get("terminal_id") != missing_terminal for record in records):
+            raise unsupported(cfg, "복구 대상과 저장된 앵커가 일치하지 않습니다")
+        live = workspaces(cfg)
+        matches = [item for item in live if item.get("label") in labels]
+        if len(matches) != 1 or matches[0]["workspace_id"] != workspace:
+            raise unsupported(cfg, "관리 작업공간이 유일하지 않거나 ID가 다릅니다")
+        panes = [pane for item in live for pane in workspace_panes(cfg, item["workspace_id"])]
+        if any(pane.get("terminal_id") == missing_terminal for pane in panes):
+            raise unsupported(cfg, "이전 앵커가 아직 살아 있어 복구하지 않았습니다")
+        before = [pane for pane in panes if pane.get("workspace_id") == workspace]
+        witnesses = [pane for pane in before if pane.get("pane_id") == witness_pane
+                     and pane.get("terminal_id") == witness_terminal
+                     and pane.get("cwd") == str(witness_cwd)
+                     and pane.get("foreground_cwd") == str(witness_cwd)]
+        if len(witnesses) != 1 or not before or any(not pane.get("terminal_id") for pane in before):
+            raise unsupported(cfg, "현재 세대의 패널·terminal ID·cwd가 일치하지 않습니다")
+        if any(tab.get("label") == "exec-anchor" for tab in tabs(cfg, workspace)):
+            raise unsupported(cfg, "이전 복구 탭이 있어 자동 재생성하지 않았습니다")
+        result = native(cfg, "tab_create", workspace=workspace, cwd=str(path), label="exec-anchor")
+        selected, tab = result.get("root_pane", {}), result.get("tab", {})
+        if (selected.get("workspace_id") != workspace or selected.get("tab_id") != tab.get("tab_id")
+                or not selected.get("pane_id") or not selected.get("terminal_id")
+                or tab.get("wspace_id", tab.get("workspace_id")) != workspace or tab.get("pane_count") != 1):
+            raise unsupported(cfg, "복구 탭 생성 결과가 불명확합니다. exec-anchor 탭을 확인하고 재생성하지 마세요")
+        await_execution_shell(cfg, workspace, selected, path)
+        after = workspace_panes(cfg, workspace)
+        preserved = all(any(all(current.get(key) == pane.get(key)
+                               for key in ("workspace_id", "tab_id", "pane_id", "terminal_id", "cwd"))
+                            for current in after) for pane in before)
+        current_generation = socket.stat()
+        current_matches = [item for item in workspaces(cfg) if item.get("label") in labels]
+        if (not preserved or len(current_matches) != 1 or current_matches[0]["workspace_id"] != workspace
+                or (generation.st_dev, generation.st_ino) != (current_generation.st_dev, current_generation.st_ino)):
+            raise unsupported(cfg, "복구 중 기존 패널 또는 서버 세대가 바뀌어 등록하지 않았습니다. exec-anchor 탭을 확인하세요")
+        key = json.dumps([scope, labels[0], str(path)])
+        saved[key] = {"workspace_id": workspace, "terminal_id": selected["terminal_id"],
+                      "recovered_from": records[0], "socket_device": generation.st_dev, "socket_inode": generation.st_ino}
+        temporary = file.with_suffix(".tmp")
+        with temporary.open("x") as out:
+            json.dump(saved, out)
+        os.replace(temporary, file)
+    print(json.dumps({"workspace_id": workspace, "pane_id": selected["pane_id"],
+                      "tab_id": selected["tab_id"], "terminal_id": selected["terminal_id"],
+                      "preserved_panes": len(before), "repaired": True}, ensure_ascii=False))
+    return 0
+
+
 def peek_run(cfg, path, command):
     _, caller = peek_context(cfg, path, command, execution=True)
     project, identity = execution_project(path)
@@ -436,7 +512,7 @@ def peek_run(cfg, path, command):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "herdr-exec.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        workspace, _ = ensure_workspace(cfg, "CLI 실행", Path.home().resolve(), reuse_verified_anchor=True)
+        workspace, _ = ensure_workspace(cfg, "명령 실행", Path.home().resolve(), verified_aliases=("CLI 실행",))
         matches = [tab for tab in tabs(cfg, workspace) if tab.get("label") == label]
         if len(matches) > 1:
             raise unsupported(cfg, f"{label} 실행 탭이 여러 개입니다. 중복 생성하지 않습니다")
@@ -563,6 +639,16 @@ def dispatch(cfg, args):
     if command == "open" and provider["execution"] == "native":
         open_ghostty(cfg)
         return 0
+    if command == "repair-execution-workspace":
+        parser = argparse.ArgumentParser(prog="vibe-terminal repair-execution-workspace")
+        parser.add_argument("--workspace", required=True)
+        parser.add_argument("--missing-terminal", required=True)
+        parser.add_argument("--witness-pane", required=True)
+        parser.add_argument("--witness-terminal", required=True)
+        parser.add_argument("--witness-cwd", required=True)
+        options = parser.parse_args(args[1:])
+        return repair_execution_workspace(cfg, options.workspace, options.missing_terminal,
+                                          options.witness_pane, options.witness_terminal, project_path(options.witness_cwd))
     if command == "native":
         parser = argparse.ArgumentParser(prog="vibe-terminal native")
         parser.add_argument("operation", choices=list(provider.get("operations", {})))

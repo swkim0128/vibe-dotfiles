@@ -504,28 +504,45 @@ def subagents(scope):
 
 
 COMPANY_QUEUE_API_VERSION = "company-queue/v1"
+QUEUE_API_VERSION = "queue/v1"
 
 
-def company_queue_projection(envelope):
-    """Project the versioned company contract without inferring legacy states."""
+def queue_projection(envelope, *, company_compat=False):
+    """Project one server-ordered queue without inferring business metadata."""
+    api_version = COMPANY_QUEUE_API_VERSION if company_compat else QUEUE_API_VERSION
+    scope = "company" if company_compat else "queue"
     snapshot = envelope.get("result")
     if (envelope.get("ok") is not True or not isinstance(snapshot, dict)
-            or snapshot.get("api_version") != COMPANY_QUEUE_API_VERSION
-            or snapshot.get("contract_ready") is not True or type(snapshot.get("api_ready")) is not bool
-            or snapshot.get("scope") != "company" or "ordering" not in snapshot
+            or snapshot.get("api_version") != api_version
+            or snapshot.get("contract_ready", not company_compat) is not True or type(snapshot.get("api_ready")) is not bool
+            or snapshot.get("scope") != scope or "ordering" not in snapshot
             or not isinstance(snapshot.get("items"), list)):
-        raise ValueError("company queue contract version or scope unavailable")
+        raise ValueError("queue contract version or scope unavailable")
     labels = {"queued": "대기", "in_progress": "진행 중", "confirmation_wait": "확인 대기",
               "condition_wait": "조건 대기", "on_hold": "보류", "done": "완료", "cancelled": "취소"}
     records = []
+    seen = set()
     for item in snapshot["items"]:
-        if not isinstance(item, dict) or type(item.get("id")) is not int or item.get("scope") != "company":
-            raise ValueError("company queue record identity unavailable")
+        if (not isinstance(item, dict) or type(item.get("id")) is not int
+                or (company_compat and item.get("scope") != "company") or item["id"] in seen):
+            raise ValueError("queue record identity unavailable")
+        seen.add(item["id"])
+        if ((not company_compat and "classification" not in item)
+                or item.get("classification") not in (None, "work", "personal")):
+            raise ValueError("queue classification contract unavailable")
         status = item.get("business_status")
-        if status not in labels or item.get("business_status_label") != labels[status]:
+        if ((status is None and (company_compat or item.get("business_status_label") is not None))
+                or (status is not None and (status not in labels
+                    or item.get("business_status_label", labels.get(status)) != labels.get(status)))):
             raise ValueError("company business status contract unavailable")
+        if item.get("metadata_present") is not None and type(item["metadata_present"]) is not bool:
+            raise ValueError("queue metadata presence contract unavailable")
+        if item.get("metadata_present") is False and any(item.get(key) is not None for key in
+                ("business_status", "business_workflow", "business_current_stage")):
+            raise ValueError("queue metadata presence conflicts with business fields")
         title = item.get("title")
-        if ((title is not None and not isinstance(title, str)) or not isinstance(item.get("received_at"), str)
+        if ((title is not None and not isinstance(title, str))
+                or ((company_compat or item.get("received_at") is not None) and not isinstance(item.get("received_at"), str))
                 or any(item.get(key) is not None and type(item[key]) is not bool
                        for key in ("urgent", "important"))):
             raise ValueError("company title, receipt or priority contract unavailable")
@@ -533,7 +550,7 @@ def company_queue_projection(envelope):
         if parent is not None and (type(parent) is not int or not isinstance(item.get("parent_title"), str)):
             raise ValueError("company parent contract unavailable")
         progress = item.get("progress")
-        if (not isinstance(progress, dict)
+        if (progress is not None or company_compat) and (not isinstance(progress, dict)
                 or any(type(progress.get(key)) is not int or progress[key] < 0
                        for key in ("numerator", "denominator"))
                 or type(progress.get("complete")) is not bool
@@ -542,23 +559,31 @@ def company_queue_projection(envelope):
                 or (progress["denominator"] > 0 and progress["complete"] is True and
                     (type(progress.get("percent")) not in (int, float) or not 0 <= progress["percent"] <= 100))):
             raise ValueError("company child progress contract unavailable")
-        if status in ("done", "cancelled"):
+        if company_compat and status in ("done", "cancelled"):
             continue
-        record = {key: item.get(key) for key in (
-            "id", "business_status", "business_status_label", "execution_status", "phase",
-            "urgent", "important", "received_at", "updated_at", "parent_queue_id", "parent_title",
-            "progress", "source", "version", "business_workflow", "business_current_stage")}
+        record = dict(item)
+        record.setdefault("business_workflow", None)
+        record.setdefault("business_current_stage", None)
+        record["business_status_label"] = labels[status] if status is not None else None
         title_missing = title is None or not title.strip()
         record.update(text="제목 없음" if title_missing else title, title_missing=title_missing,
-                      state=item["business_status_label"],
+                      state=record["business_status_label"],
                       queue_status=item.get("execution_status"), stage=item.get("phase"),
                       needs_review=status == "confirmation_wait")
         workflow = item.get("business_workflow")
         stages = workflow.get("stages", []) if isinstance(workflow, dict) else []
         current = item.get("business_current_stage")
         current_id = current.get("id") if isinstance(current, dict) else None
+        if not company_compat:
+            record["stage"] = current_id
+        stage_statuses = item.get("business_stage_statuses", [])
+        if not isinstance(stage_statuses, list):
+            raise ValueError("company stage statuses contract unavailable")
+        completed_ids = {entry["id"] for entry in stage_statuses if isinstance(entry, dict)
+                         and isinstance(entry.get("id"), str) and entry.get("status") == "completed"}
         record["workflow_flow"] = [{"id": stage["id"], "label": stage["label"],
-                                    "state": "current" if current_id is not None and stage["id"] == current_id else "neutral"}
+                                    "state": "current" if current_id is not None and stage["id"] == current_id
+                                    else "completed" if stage["id"] in completed_ids else "neutral"}
                                    for stage in stages if isinstance(stage, dict)
                                    and isinstance(stage.get("id"), str) and isinstance(stage.get("label"), str)]
         record["importance_label"] = "중요" if item.get("important") is True else "비중요" if item.get("important") is False else ""
@@ -575,14 +600,18 @@ def company_queue_projection(envelope):
             record["user_report"]["user_reported_current_progress"] = progress_report["text"]
         records.append(record)
     # Ordering and child progress belong to the API, including unresolved policies.
-    return {"state": "observed", "view": "company", "read_only": True, "binding": None,
-            "reason": "회사 계약 조회 전용 · 상태 변경·실행·완료 확인 없음",
-            "company_api": {"api_version": COMPANY_QUEUE_API_VERSION, "contract_ready": True,
+    return {"state": "observed", "view": "company" if company_compat else "unified", "read_only": True, "binding": None,
+            "reason": "단일 큐 조회 전용 · 상태 변경·실행·완료 확인 없음",
+            "company_api" if company_compat else "queue_api": {"api_version": api_version, "contract_ready": snapshot.get("contract_ready"),
                             "api_ready": snapshot["api_ready"], "synthetic": snapshot.get("synthetic") is True},
             "ordering": snapshot["ordering"], "total": len(records), "records": records,
-            "queued_count": sum(row["business_status"] == "queued" for row in records),
+            "queued_count": sum(row.get("business_status") == "queued" for row in records),
             "review_count": sum(row["needs_review"] for row in records),
             "observed_at": datetime.now().astimezone().isoformat(), "limited": False}
+
+
+def company_queue_projection(envelope):
+    return queue_projection(envelope, company_compat=True)
 
 
 def current_task(scope):
@@ -620,7 +649,7 @@ def current_task(scope):
 
     scope["_phase"] = "queue_list"
     try:
-        listed = read("company-list", "--all")
+        listed = read("queue-list", "--all")
     except (TimeoutError, subprocess.TimeoutExpired, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         if isinstance(error, subprocess.CalledProcessError) and not re.search(
                 r"\bdatabase (?:table )?is (?:locked|busy)\b", error.stderr or "", re.IGNORECASE):
@@ -628,10 +657,10 @@ def current_task(scope):
         if not read_only:
             recheck_parent(scope, context)
         scope["_phase"] = "queue_list"
-        return {"state": "transient_failure", "binding": binding,
+        return {"state": "transient_failure", "view": "unified", "read_only": True, "binding": None,
                 "error_type": type(error).__name__}
     if not isinstance(listed, dict):
-        raise ValueError("company queue envelope unavailable; legacy fallback disabled")
+        raise ValueError("queue envelope unavailable; legacy fallback disabled")
     if read_only:
         if bound_parent(scope) != context:
             raise ScopeError("TUI parent changed during public queue read")
@@ -639,8 +668,8 @@ def current_task(scope):
         recheck_parent(scope, context)
     # The public CLI prints the HTTP envelope's result after a successful call.
     envelope = {"ok": True, "result": listed} if "api_version" in listed else listed
-    result = company_queue_projection(envelope)
-    result["company_api"].update(source_cli=cli, operation="company-list")
+    result = queue_projection(envelope)
+    result["queue_api"].update(source_cli=cli, operation="queue-list")
     return result
 
 
@@ -797,6 +826,9 @@ if __name__ == "__main__":
             result = {"state": "failed"}
             error_type = type(error).__name__
             error_module = getattr(error, "name", None)
+        if sys.argv[1] == "--current-task":
+            result.setdefault("view", "unified")
+            result.setdefault("read_only", True)
         result["phase"] = scope.get("_phase")
         result["error_type"] = error_type or result.get("error_type")
         observation_receipt(scope, result, result["error_type"], error_module)

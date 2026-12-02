@@ -1,0 +1,151 @@
+diff --git a/src/client/shell/input_source.rs b/src/client/shell/input_source.rs
+index 7997c72..b8936d8 100644
+--- a/src/client/shell/input_source.rs
++++ b/src/client/shell/input_source.rs
+@@ -3,11 +3,13 @@ use super::*;
+ impl ClientShellState {
+     fn wants_ascii_input(&self) -> bool {
+         if let Some(overlay) = self.overlay.as_ref() {
++            if let ClientShellOverlay::Navigator(navigator) = overlay {
++                return !navigator.search_focused;
++            }
+             return matches!(
+                 overlay,
+                 ClientShellOverlay::ConfirmClose(_)
+                     | ClientShellOverlay::Help(_)
+-                    | ClientShellOverlay::Navigator(_)
+                     | ClientShellOverlay::WorktreeRemove(_)
+                     | ClientShellOverlay::ContextMenu(_)
+                     | ClientShellOverlay::GlobalMenu(_)
+diff --git a/src/client/shell/overlay_input.rs b/src/client/shell/overlay_input.rs
+index 7f797ef..d9cc3a1 100644
+--- a/src/client/shell/overlay_input.rs
++++ b/src/client/shell/overlay_input.rs
+@@ -733,12 +733,28 @@ impl ClientShellState {
+                 outcome.repaint = true;
+                 return;
+             }
+-            if matches!(code, KeyCode::Down | KeyCode::Char('j')) && modifiers.is_empty() {
++            if matches!(code, KeyCode::Down | KeyCode::Char('j')) && modifiers.is_empty()
++                || self
++                    .config
++                    .keybinds
++                    .keybinds
++                    .navigate
++                    .pane_down
++                    .matches_direct_key(key)
++            {
+                 self.move_navigator_selection(1);
+                 outcome.repaint = true;
+                 return;
+             }
+-            if matches!(code, KeyCode::Up | KeyCode::Char('k')) && modifiers.is_empty() {
++            if matches!(code, KeyCode::Up | KeyCode::Char('k')) && modifiers.is_empty()
++                || self
++                    .config
++                    .keybinds
++                    .keybinds
++                    .navigate
++                    .pane_up
++                    .matches_direct_key(key)
++            {
+                 self.move_navigator_selection(-1);
+                 outcome.repaint = true;
+                 return;
+diff --git a/src/client/shell/tests/copy.rs b/src/client/shell/tests/copy.rs
+index 317950c..2f432ef 100644
+--- a/src/client/shell/tests/copy.rs
++++ b/src/client/shell/tests/copy.rs
+@@ -1311,6 +1311,92 @@ fn navigator_keeps_empty_workspaces_searchable_without_status_filters() {
+     }
+ }
+ 
++#[test]
++fn navigator_reuses_hangul_navigation_bindings_but_preserves_search_input() {
++    for switch_ascii in [false, true] {
++        let mut config = Config::default();
++        config.experimental.switch_ascii_input_source_in_prefix = switch_ascii;
++        config.keys.navigate_pane_down =
++            crate::config::BindingConfig::Many(vec!["j".into(), "ㅓ".into()]);
++        config.keys.navigate_pane_up =
++            crate::config::BindingConfig::Many(vec!["k".into(), "ㅏ".into()]);
++        let mut projected = snapshot();
++        projected.panes[0].label = Some("jkㅓㅏ한글".into());
++        let mut sibling = projected.panes[0].clone();
++        sibling.pane_id = "pane_2".into();
++        sibling.focused = false;
++        projected.panes.push(sibling);
++        let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
++        state.set_snapshot(Box::new(projected));
++        state.set_pane_surface(surface());
++        state.mode = ClientShellMode::Terminal;
++        state.open_navigator_overlay();
++        state.reconcile_input_source();
++        let changes = |ascii| if switch_ascii { vec![ascii] } else { Vec::new() };
++        assert_eq!(state.take_input_source_changes(), changes(true));
++        let target = |id: &str| {
++            Some(ClientNavigatorTarget::Pane {
++                endpoint_id: ClientEndpointId::Local,
++                pane_id: id.into(),
++            })
++        };
++        let selected = |state: &ClientShellState| {
++            let Some(ClientShellOverlay::Navigator(navigator)) = &state.overlay else {
++                panic!("navigator");
++            };
++            navigator.selected.clone()
++        };
++        for (down, up) in [
++            (b"j".as_slice(), b"k".as_slice()),
++            ("ㅓ".as_bytes(), "ㅏ".as_bytes()),
++            (b"\x1b[B".as_slice(), b"\x1b[A".as_slice()),
++        ] {
++            let outcome = state.handle_input_bytes(down);
++            assert!(outcome.actions.is_empty());
++            assert_eq!(selected(&state), target("pane_2"), "switch_ascii={switch_ascii}");
++            let outcome = state.handle_input_bytes(up);
++            assert!(outcome.actions.is_empty());
++            assert_eq!(selected(&state), target("pane_1"), "switch_ascii={switch_ascii}");
++        }
++        assert!(state.take_input_source_changes().is_empty());
++        state.handle_input_bytes(b"/");
++        assert_eq!(state.take_input_source_changes(), changes(false));
++        state.handle_input_bytes("jkㅓㅏ한글".as_bytes());
++        let Some(ClientShellOverlay::Navigator(navigator)) = &state.overlay else {
++            panic!("search");
++        };
++        assert!(navigator.search_focused);
++        assert_eq!(navigator.query.as_str(), "jkㅓㅏ한글");
++        assert!(navigator.selected.is_none());
++        state.handle_input_bytes(b"\x1b[B");
++        assert_eq!(selected(&state), target("pane_2"));
++        state.handle_input_bytes(b"\x1b[A");
++        assert_eq!(selected(&state), target("pane_1"));
++        let outcome = state.handle_input_bytes(b"\r");
++        assert!(state.overlay.is_none());
++        assert!(matches!(outcome.actions.as_slice(), [ClientShellAction::Endpoint { request, .. }]
++            if matches!(&request.method, crate::api::schema::Method::PaneFocus(target) if target.pane_id == "pane_1")));
++        assert!(state.take_input_source_changes().is_empty());
++
++        state.open_navigator_overlay();
++        state.reconcile_input_source();
++        assert_eq!(state.take_input_source_changes(), changes(true));
++        state.handle_input_bytes(b"/");
++        assert_eq!(state.take_input_source_changes(), changes(false));
++        state.handle_input_bytes("jkㅓㅏ한글".as_bytes());
++        state.handle_input_bytes(b"\x1b");
++        assert_eq!(state.take_input_source_changes(), changes(true));
++        let Some(ClientShellOverlay::Navigator(navigator)) = &state.overlay else {
++            panic!("search escape keeps the list");
++        };
++        assert!(!navigator.search_focused);
++        assert_eq!(navigator.query.as_str(), "jkㅓㅏ한글");
++        state.handle_input_bytes(b"\x1b");
++        assert!(state.overlay.is_none());
++        assert_eq!(state.take_input_source_changes(), changes(false));
++    }
++}
++
+ #[test]
+ fn navigator_horizontal_arrows_jump_sections_but_edit_the_search_cursor() {
+     let mut projected = snapshot();

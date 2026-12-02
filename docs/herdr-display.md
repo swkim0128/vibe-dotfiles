@@ -29,6 +29,10 @@ HUD는 공식 `agent_session`의 전체 native ID와 실제 전경 CLI PID, pane
 
 표시 metadata는 의미 상태를 변경하지 않고 15초 후 만료된다. native ID가 없으면 `HUD 미연결`, 연결·PID·저장소 검증이 실패하면 `HUD 연결 미확인`을 표시한다. 실제 관측이 없는 서브·요청 수를 0으로 만들지 않는다. 대화 연결에는 하네스 저장소의 Herdr SessionStart 배포와 사용자 훅 신뢰가 필요하다. 기존 대화에 새 SessionStart가 없으면 연결 여부는 미확인으로 남는다.
 
+스페이스 둘째 줄은 `state_icon`과 `$agent_counts`를 표시한다. 기존 5초 수집에서 pane 목록을 한 번 읽어 인식된 에이전트만 스페이스별로 센다. `W/B/D/I/?`는 working/blocked/done/idle/unknown이며, done은 응답 종료를 뜻한다. 일반 셸은 제외한다. 정상 수집한 0개는 `W0 B0 D0 I0 ?0`, 수집 실패는 `집계 실패`로 구분한다. 표시 실행기 전체가 중단되면 15초 후 집계 토큰이 사라지고 상태 아이콘은 남는다. 폭이 부족하면 기존 토큰 렌더러가 줄여 표시한다. 두 줄·공백 1행·배경·역할·선택 강조는 유지한다.
+
+영역·항목 구분선은 `herdr/patches/sidebar-dividers.patch`의 본체 변경이 필요하다. 각 항목 뒤에 선 1행을 추가하고 설정된 공백은 보존한다. 그 간격을 렌더링·스크롤·선택 항목 표시에서 함께 사용하며 선에는 항목 클릭 좌표를 만들지 않는다. New 위 선은 높이가 부족하면 생략하고 기존 New–Agents 경계와 드래그 좌표를 유지한다. 가로선과 사이드바·본문 사이의 전체 높이 세로선은 기존 팔레트의 회색 `overlay1`을 사용한다. 현재 Catppuccin에서는 `#7f849c`로 배경 `#24273a`와 구별한다. 세로선은 기존 마지막 전용 열을 사용하며 본문이나 항목 폭을 추가로 차지하지 않는다. 본체 설치 링크를 바꿔도 이미 실행 중인 클라이언트 코드는 바뀌지 않는다.
+
 검증: `cargo clippy --locked --manifest-path herdr/runtime/Cargo.toml -- -D warnings`, `python3 -B tests/test_herdr_display.py`. 기존 Python 검사는 HUD 검증 계약과 이관 전 동작을 확인한다. 실제 Rust 실행·설정 검사·reload는 Herdr 안의 기존 제어 셸에서 수행한다.
 
 ### work/personal 사이드바 반영 확인
@@ -153,6 +157,8 @@ Herdr에서 `prefix+i` 또는 `prefix+ㅑ`를 누르면 ‘재시작 / 닫기’
 세밀한 비율 지원 패치는 `herdr/patches/status-height.patch`에 보존한다. 기준은 Herdr `v0.9.5`·commit `2ecf19a`이며 `src/layout.rs`의 두 비율 정규화 경로를 0.01~0.99로 맞춘다. 해당 기준 소스와 다른 변경을 보존하는 별도 checkout에서 패치 적용 가능 여부를 확인한 뒤 사용한다. 이 파일의 보관이나 dotfiles 설치는 Herdr 본체 빌드·배포를 수행하지 않으며 실제 서버 반영과 별개다. 다른 버전이나 다른 컴퓨터에는 해당 서버의 소스·빌드·프로세스 보존 배포 절차가 필요하다. 설치기의 자동 다운로드·자동 본체 빌드는 추가하지 않는다.
 
 현재 통합 후보에 함께 적용된 Shift+Y 들여쓰기 제거 변경도 `herdr/patches/copy-dedent.patch`에 5개 파일의 diff 원문으로 보존한다. 높이 패치와 적용 범위가 겹치지 않으며 기준 버전·별도 본체 반영 조건은 [패치 안내](../herdr/patches/README.md)를 따른다.
+
+Go To의 한글 이동 후보는 `herdr/patches/goto-hangul.patch`에 보관한다. 목록에서는 기존 `navigate_pane_down = ["j", "ㅓ"]`, `navigate_pane_up = ["k", "ㅏ"]`를 재사용하고 화살표도 유지한다. 검색 칸에서는 이 이동 바인딩을 적용하지 않으며, 한영 자동변환이 켜져 있어도 ASCII 요청을 해제해 이전 입력 소스를 복원한다. 검색 중 Esc는 목록으로 돌아가고 다음 Esc는 창을 닫는다. 자동변환 on/off의 입력·전환 요청 회귀 19건과 release·프로토콜22 호환을 확인했다. 2026-11-27 후보를 설치해 새 클라이언트 연결까지 성공했으나 터미널 I/O 오류로 분리됐다. 기존 화면은 유지했으며 지속 화면 적용과 실제 macOS 한영 전환은 미검증이다.
 
 ## 이 TUI에서 현재 작업과 부모 대화의 서브에이전트 보기
 

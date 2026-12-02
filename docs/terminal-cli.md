@@ -23,12 +23,15 @@ dotfiles 설치기는 `~/.local/bin/vibe-terminal`을 같은 진입점으로 연
 | `vibe-terminal select-project` | 검색 경로 목록으로 fzf 선택. 취소는 빈 stdout·종료코드 0 |
 | `vibe-terminal commands common\|main\|sub` | 해당 사용자 명령 목록 원문 반환 |
 | `vibe-terminal start NAME PATH` | 작업공간 생성·재사용. AI는 자동 시작하지 않음 |
-| `vibe-terminal peek PATH [run COMMAND]` | 일반 peek는 열람용 셸을 준비. Herdr의 run은 현재 실행세션의 `CLI 실행` 작업공간에서 프로젝트별 `exec·<프로젝트명>` 탭을 사용. 응답은 제출 결과 |
+| `vibe-terminal peek PATH [run COMMAND]` | 일반 peek는 열람용 셸을 준비. Herdr의 run은 현재 실행세션의 `명령 실행` 작업공간에서 프로젝트별 `exec·<프로젝트명>` 탭을 사용. 기존 `CLI 실행`은 저장된 작업공간 ID·생성 cwd·terminal ID가 일치할 때 재사용. 응답은 제출 결과 |
+| `vibe-terminal repair-execution-workspace --workspace ID --missing-terminal OLD --witness-pane PANE --witness-terminal CURRENT --witness-cwd PATH` | 명시 복구 전용. 현재 Herdr 문맥에서 옛 앵커의 전체 작업공간 내 부재와 대상의 유일성, 현재 패널·terminal ID·cwd·소켓 소유자·복구 중 소켓 세대를 확인. 기존 패널을 보존하고 별도 `exec-anchor` 홈 셸을 생성·유휴 확인한 뒤 공식 연결 기록에 등록 |
 | `vibe-terminal fzf [--window]` | 프로젝트 선택. Herdr는 `--window`만 지원 |
 | `vibe-terminal helper project\|issue ...` | dotfiles가 소유한 기존 cmux 런처 호출 |
 | `vibe-terminal native OP --params JSON [--timeout N]` | 정의된 일반 provider 동작만 실행. AI agent 동작은 포함하지 않음 |
 
 기존 `terminal status`처럼 앞에 `terminal`을 붙여도 동일하게 처리한다. 일반 진입점의 미지원 동작·설정 오류는 종료코드 2, cmux 런처의 기존 tmux 경로 재개는 내부 종료코드 10을 사용한다. 변경 명령 실패를 자동 재시도하지 않는다.
+
+복구 인자는 최신 읽기 조회에서 확인한 값만 사용한다. 일반 실행은 앵커가 없으면 계속 거부하며 자동 복구하지 않는다. 복구는 명령을 제출하거나 기존 업무 패널의 cwd·프로세스를 바꾸지 않는다. 옛 연결은 `recovered_from`과 기존 호환 이름 기록으로 보존한다. 생성 후 확인이 실패하면 탭을 임의로 닫거나 재생성하지 않고 `exec-anchor`의 실제 상태부터 확인한다. 복구 성공도 실행 명령의 완료를 뜻하지 않으며, 이후 `peek PATH run COMMAND`의 실제 출력을 확인해야 한다.
 
 ## 데이터와 선택 연동
 

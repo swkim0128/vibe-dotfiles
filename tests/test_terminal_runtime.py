@@ -220,7 +220,7 @@ class RuntimeTests(unittest.TestCase):
             return {}
         with patch.dict(os.environ, {"HERDR_PANE_ID": "w2:p1"}), patch.object(runtime, "execution_project", return_value=(self.home.name, self.home)), patch.object(runtime, "ensure_workspace", return_value=("w2", False)) as ensure, patch.object(runtime, "native", side_effect=api), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(runtime.peek_run(cfg, self.home, command), 0)
-        ensure.assert_called_once_with(cfg, "CLI 실행", Path.home().resolve(), reuse_verified_anchor=True)
+        ensure.assert_called_once_with(cfg, "명령 실행", Path.home().resolve(), verified_aliases=("CLI 실행",))
         self.assertIn(("workspace_panes", {"workspace": "w2"}), calls)
         self.assertIn(("pane_process_info", {"pane": "w2:p3"}), calls)
         self.assertEqual(json.loads(out.getvalue()), {"workspace_id": "w2", "pane_id": "w2:p3", "tab_id": "w2:t3", "created": False, "cwd": str(self.home), "command": command, "submitted": True, "completion": "unknown"})
@@ -386,6 +386,119 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(runtime, "native", return_value={"workspaces": [{"workspace_id": "w-existing", "label": "project"}]}):
             with self.assertRaises(ValueError):
                 runtime.ensure_workspace(cfg, "project", self.home)
+
+    def test_execution_workspace_compatibility_requires_the_saved_anchor(self):
+        cfg = self.configured()
+        state = self.home / ".local/state/vibe-tools"
+        state.mkdir(parents=True)
+        key = json.dumps(["other-selector", "CLI 실행", str(self.home)])
+        (state / "herdr-workspaces.json").write_text(json.dumps({
+            key: {"workspace_id": "wB", "terminal_id": "original-terminal"},
+        }))
+        for labels, terminal, cwd, expected in (
+            (["CLI 실행"], "original-terminal", self.home, ("wB", False)),
+            (["명령 실행"], "original-terminal", self.home, ("wB", False)),
+            (["CLI 실행"], "replacement-terminal", self.home, None),
+            (["명령 실행"], "original-terminal", self.home / "other", None),
+            (["CLI 실행", "명령 실행"], "original-terminal", self.home, None),
+        ):
+            with self.subTest(labels=labels, terminal=terminal, cwd=cwd):
+                results = {
+                    "workspace_list": {"workspaces": [
+                        {"workspace_id": identity, "label": label}
+                        for identity, label in zip(("wB", "wC"), labels)
+                    ]},
+                    "workspace_panes": {"panes": [{"terminal_id": terminal, "cwd": str(cwd)}]},
+                }
+                with patch.object(runtime, "native", side_effect=lambda _, action, **params: results[action]):
+                    if expected:
+                        self.assertEqual(runtime.ensure_workspace(
+                            cfg, "명령 실행", self.home, verified_aliases=("CLI 실행",)), expected)
+                    else:
+                        with self.assertRaises(ValueError):
+                            runtime.ensure_workspace(cfg, "명령 실행", self.home, verified_aliases=("CLI 실행",))
+
+
+    def test_explicit_execution_repair_preserves_work_and_rejects_uncertain_identity(self):
+        self.home = self.home.resolve()
+        cfg = {**self.configured(), "herdr_context": True, "provider_context": True}
+        state = self.home / ".local/state/vibe-tools"
+        state.mkdir(parents=True)
+        file = state / "herdr-workspaces.json"
+        endpoint = self.home / "herdr.sock"
+        original = {"workspace_id": "wB", "pane_id": "wB:p1", "tab_id": "wB:t1",
+                    "terminal_id": "witness", "cwd": str(self.home), "foreground_cwd": str(self.home)}
+        anchor = {**original, "pane_id": "wB:p2", "tab_id": "wB:t2", "terminal_id": "new-anchor"}
+        is_socket = Path.is_socket
+        for case in ("ok", "old_alive", "duplicate", "wrong_terminal", "wrong_cwd", "wrong_record",
+                     "unknown_tab", "idle_unconfirmed", "pane_changed", "generation_changed", "owner"):
+            with self.subTest(case=case):
+                # Socket metadata is doubled; real provider/idle-shell checks have separate coverage.
+                endpoint.write_text("socket metadata fixture")
+                key = json.dumps([str(endpoint), "CLI 실행", str(self.home)])
+                saved = {key: {"workspace_id": "wB", "terminal_id": "old-anchor"}}
+                if case == "wrong_record":
+                    saved[key]["workspace_id"] = "other-workspace"
+                file.write_text(json.dumps(saved))
+                before_bytes = file.read_bytes()
+                calls = []
+                created = False
+                def api(_cfg, action, **params):
+                    nonlocal created
+                    calls.append((action, params))
+                    if action == "workspace_list":
+                        values = [{"workspace_id": "wB", "label": "명령 실행"},
+                                  {"workspace_id": "wA", "label": "work"}]
+                        if case == "duplicate":
+                            values.append({"workspace_id": "wC", "label": "CLI 실행"})
+                        return {"workspaces": values}
+                    if action == "workspace_panes":
+                        if params["workspace"] != "wB":
+                            return {"panes": [{"terminal_id": "old-anchor"}] if case == "old_alive" else []}
+                        values = [dict(original)]
+                        if created:
+                            values.append(anchor)
+                            if case == "pane_changed":
+                                values[0]["terminal_id"] = "replacement"
+                        return {"panes": values}
+                    if action == "tab_list":
+                        return {"tabs": [{"label": "exec-anchor"}] if case == "unknown_tab" else []}
+                    self.assertEqual((action, params), ("tab_create", {
+                        "workspace": "wB", "cwd": str(self.home), "label": "exec-anchor"}))
+                    created = True
+                    if case == "generation_changed":
+                        replacement = endpoint.with_suffix(".next")
+                        replacement.write_text("changed-generation")
+                        replacement.replace(endpoint)
+                    return {"root_pane": anchor, "tab": {"tab_id": "wB:t2", "workspace_id": "wB", "pane_count": 1}}
+                with patch.dict(os.environ, {"HERDR_SOCKET_PATH": str(endpoint)}), \
+                     patch.object(runtime.Path, "is_socket", lambda current: current == endpoint or is_socket(current)), \
+                     patch.object(runtime, "peek_context", return_value=("wA", "wA:p1")), \
+                     patch.object(runtime, "native", side_effect=api), \
+                     patch.object(runtime, "await_execution_shell", side_effect=ValueError("idle unconfirmed") if case == "idle_unconfirmed" else None) as idle, \
+                     patch.object(runtime.os, "getuid", return_value=-1 if case == "owner" else os.stat(endpoint).st_uid), \
+                     contextlib.redirect_stdout(io.StringIO()) as output:
+                    args = (cfg, "wB", "old-anchor", "wB:p1",
+                            "other-terminal" if case == "wrong_terminal" else "witness",
+                            self.home / "other" if case == "wrong_cwd" else self.home)
+                    if case == "ok":
+                        self.assertEqual(runtime.repair_execution_workspace(*args), 0)
+                        updated = json.loads(file.read_text())
+                        self.assertEqual(updated[key], saved[key])
+                        record = updated[json.dumps([str(endpoint), "명령 실행", str(self.home)])]
+                        self.assertEqual(record["terminal_id"], "new-anchor")
+                        self.assertEqual(record["recovered_from"], saved[key])
+                        self.assertEqual(json.loads(output.getvalue())["preserved_panes"], 1)
+                        idle.assert_called_once_with(cfg, "wB", anchor, self.home)
+                        self.assertEqual(runtime.ensure_workspace(cfg, "명령 실행", self.home,
+                                                                 verified_aliases=("CLI 실행",)), ("wB", False))
+                    else:
+                        with self.assertRaises(ValueError):
+                            runtime.repair_execution_workspace(*args)
+                        self.assertEqual(file.read_bytes(), before_bytes)
+                self.assertEqual(sum(action == "tab_create" for action, _ in calls), int(created))
+                self.assertFalse(any(action in ("pane_run", "workspace_focus", "workspace_create") for action, _ in calls))
+                endpoint.unlink()
 
 
     def test_ghostty_uses_argv_and_clears_old_context(self):
