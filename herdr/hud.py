@@ -85,7 +85,7 @@ def official_ref(pane):
     ref = pane.get("agent_session") or {}
     harness = pane.get("agent")
     native = ref.get("value", "")
-    if (harness not in ("codex", "claude") or ref.get("agent") != harness
+    if (harness not in ("codex", "claude", "agy") or ref.get("agent") != harness
             or ref.get("kind") != "id" or not re.fullmatch(r"[0-9a-fA-F-]{36}", native)
             or ref.get("source") != f"herdr:{harness}"):
         raise ValueError("official full native identity missing")
@@ -424,9 +424,9 @@ def bound_parent(scope):
         harness, native, pid, stamp = identity(parent)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         raise ScopeError("official parent identity unavailable") from error
-    if (harness != "codex" or pid not in scope["parent_cli_pids"]
+    if (harness not in ("codex", "agy") or pid not in scope["parent_cli_pids"]
             or stamp != scope["parent_stamp"]):
-        raise ScopeError("parent Codex process changed")
+        raise ScopeError("parent AI process changed")
     binding = [native, pid, stamp]
     if scope.get("binding") is not None and scope["binding"] != binding:
         raise ScopeError("parent process recycled")
@@ -661,7 +661,7 @@ def current_task(scope):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("queue observation deadline")
-        identity_args = [] if read_only else ["--tool", "codex", "--conversation-id", native]
+        identity_args = [] if read_only else ["--tool", harness, "--conversation-id", native]
         result = subprocess.run([cli, action, *map(str, args), *identity_args, "--json"], cwd=cwd,
                                 capture_output=True, check=True, timeout=remaining)
         if len(result.stdout) > 1048576:

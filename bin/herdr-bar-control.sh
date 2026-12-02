@@ -81,9 +81,9 @@ fi
 
 if [[ -z "$bar" || "$mode" == ensure ]]; then
   agent=$(jq -r '.result.pane.agent // empty' <<<"$parent")
-  if [[ "$agent" == "codex" ]]; then
+  if [[ "$agent" == "codex" || "$agent" == "agy" ]]; then
     "$runner" bar ensure --tab "$tab" --parent-pane "$caller"
-  elif [[ "$agent" == "agy" || "$agent" == "claude" ]]; then
+  elif [[ "$agent" == "claude" ]]; then
     "$runner" bar ensure --tab "$tab"
   else
     fail '상태 TUI를 연결할 AI 패널(codex/agy/claude)이 아닙니다.'

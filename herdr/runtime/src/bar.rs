@@ -52,7 +52,7 @@ fn process(pane: &Value) -> Result<(bool, Value)> {
     let mut is_bar = false;
     let mut cli_pids = Vec::new();
     for process in processes {
-        if matches!(process["name"].as_str(), Some("codex" | "claude")) {
+        if matches!(process["name"].as_str(), Some("codex" | "claude" | "agy")) {
             cli_pids.push(process["pid"].clone());
         }
         let argv = process["argv"].as_array();
@@ -271,7 +271,7 @@ fn ensure(tab: &str, config: &Value, scope: Option<&(String, String)>, replace: 
             "message":"기존 상태 TUI를 보존했습니다. 직접 닫은 뒤 같은 scope 명령으로 새로 여세요."}));
     }
     if let Some((parent, _)) = scope {
-        if !work.iter().any(|(pane, _)| pane["pane_id"].as_str() == Some(parent.as_str()) && pane["agent"] == "codex") {
+        if !work.iter().any(|(pane, _)| pane["pane_id"].as_str() == Some(parent.as_str()) && matches!(pane["agent"].as_str(), Some("codex" | "agy"))) {
             return Err("명시한 부모 Codex pane이 이 탭에 없습니다".into());
         }
     }
@@ -464,7 +464,7 @@ pub(super) fn entry(args: &[String]) -> Result<()> {
         let parent = invoked.map(str::to_owned).or(inherited)
             .ok_or("호출 pane 문맥이 없습니다. Codex pane에서 prefix+i 또는 prefix+ㅑ를 사용하세요")?;
         let pane = call("pane.get", json!({"pane_id":parent}))?["pane"].clone();
-        if pane["agent"] != "codex" || pane["agent_session"].is_null() {
+        if !matches!(pane["agent"].as_str(), Some("codex" | "agy")) || (pane["agent"] == "codex" && pane["agent_session"].is_null()) {
             return Err("호출 pane의 공식 Codex 부모 대화가 없습니다. Codex pane에서 prefix+i 또는 prefix+ㅑ를 사용하세요. 기존 pane은 유지합니다".into());
         }
         args.splice(index..=index, ["--parent-pane".to_owned(), parent]);
