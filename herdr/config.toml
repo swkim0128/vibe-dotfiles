@@ -101,3 +101,5 @@ auto_switch = false
 
 [theme.custom]
 sidebar_bg = "#24273a"
+active_row_bg = "#313244"
+selection_bg = "#45475a"
