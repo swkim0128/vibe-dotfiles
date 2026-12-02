@@ -78,8 +78,8 @@ tab_bar_right = [
 
 [ui.sidebar.agents]
 rows = [
-  ["state_icon", "tab"],
-  ["$project_name"],
+  ["state_icon", { token = "tab", fg = "#f5f5ff", bold = true }],
+  [{ token = "$project_name", fg = "#f5f5ff", bold = true }],
 ]
 
 [ui.sidebar.spaces]
