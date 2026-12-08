@@ -85,9 +85,10 @@ def official_ref(pane):
     ref = pane.get("agent_session") or {}
     harness = pane.get("agent")
     native = ref.get("value", "")
+    expected_sources = (f"herdr:{harness}", "herdr:antigravity_cli") if harness == "agy" else (f"herdr:{harness}",)
     if (harness not in ("codex", "claude", "agy") or ref.get("agent") != harness
             or ref.get("kind") != "id" or not re.fullmatch(r"[0-9a-fA-F-]{36}", native)
-            or ref.get("source") != f"herdr:{harness}"):
+            or ref.get("source") not in expected_sources):
         raise ValueError("official full native identity missing")
     return harness, native
 
@@ -661,7 +662,7 @@ def current_task(scope):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("queue observation deadline")
-        identity_args = [] if read_only else ["--tool", harness, "--conversation-id", native]
+        identity_args = [] if (read_only or harness != "codex") else ["--tool", harness, "--conversation-id", native]
         result = subprocess.run([cli, action, *map(str, args), *identity_args, "--json"], cwd=cwd,
                                 capture_output=True, check=True, timeout=remaining)
         if len(result.stdout) > 1048576:
@@ -672,8 +673,9 @@ def current_task(scope):
     try:
         listed = read("queue-list", "--all")
     except (TimeoutError, subprocess.TimeoutExpired, json.JSONDecodeError, subprocess.CalledProcessError) as error:
+        stderr_text = error.stderr.decode("utf-8", "replace") if isinstance(getattr(error, "stderr", None), bytes) else (getattr(error, "stderr", None) or "")
         if isinstance(error, subprocess.CalledProcessError) and not re.search(
-                r"\bdatabase (?:table )?is (?:locked|busy)\b", error.stderr or "", re.IGNORECASE):
+                r"\bdatabase (?:table )?is (?:locked|busy)\b", stderr_text, re.IGNORECASE):
             raise
         if not read_only:
             recheck_parent(scope, context)
