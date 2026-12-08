@@ -21,6 +21,22 @@ import status
 
 
 class SidebarTests(unittest.TestCase):
+    def test_SCN_01_second_line_only_shows_working_task_without_identity_fallback(self):
+        # Given: the same native task title across actual lifecycle states.
+        pane = {"agent": "codex", "terminal_title_stripped": "/repo | main | model | 현재 수정 중"}
+        for state in ("idle", "done", "blocked", "unknown", "waiting", None):
+            with self.subTest(state=state):
+                # When / Then: non-working states never publish the ordinary task line.
+                self.assertEqual(hud.sidebar_task({**pane, "agent_status": state}, None, {}), "")
+        self.assertEqual(hud.sidebar_task({**pane, "agent_status": "working"}, None, {}), "현재 수정 중")
+        for task in ("", "작업 미확인", "작업 제목 미확인", "모델 미확인",
+                     "00000000-0000-0000-0000-111111111111"):
+            with self.subTest(task=task):
+                # When / Then: absent content never becomes a placeholder or session ID.
+                missing = {**pane, "agent_status": "working",
+                           "terminal_title_stripped": f"/repo | main | model | {task}"}
+                self.assertEqual(hud.sidebar_task(missing, None, {}), "")
+
     def test_project_mapping_does_not_use_issue_alias_as_project_name(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -76,7 +92,7 @@ class SidebarTests(unittest.TestCase):
                         tokens_by_pane[report.kwargs["pane_id"]] = report.kwargs["tokens"]
                     return tokens_by_pane
 
-                single = {"project_name": "repo", "sidebar_task": "작업 미확인",
+                single = {"project_name": "repo", "sidebar_task": "",
                           "sidebar_title": "repo", "sidebar_context": ""}
                 self.assertEqual(refresh(first)[first["pane_id"]], single)
                 multiple = refresh(first, second, other)
@@ -92,12 +108,12 @@ class SidebarTests(unittest.TestCase):
 
     def test_current_task_matches_official_session_and_rejects_stale_or_ambiguous_state(self):
         for age, watching, count, expected in ((0, True, 1, "T-A · 첫째 작업"),
-                                               (45, True, 1, "작업 미확인"),
-                                               (0, False, 1, "작업 미확인"),
-                                               (0, True, 2, "작업 미확인")):
+                                               (45, True, 1, ""),
+                                               (0, False, 1, ""),
+                                               (0, True, 2, "")):
             with self.subTest(age=age, watching=watching, count=count):
                 native = "11000000-0000-0000-0000-000000000000"
-                pane = {"agent": "codex", "agent_status": "idle", "cwd": "/repo",
+                pane = {"agent": "codex", "agent_status": "working", "cwd": "/repo",
                         "foreground_cwd": "/repo", "agent_session":
                         {"agent": "codex", "kind": "id", "source": "herdr:codex", "value": native}}
                 digest = hashlib.sha256(native.encode()).hexdigest()
@@ -131,12 +147,12 @@ class SidebarTests(unittest.TestCase):
             socket_path = Path(directory) / "herdr.sock"
             hud.publish_sidebar_queue(socket_path, 1, pane, "codex", native, records)
             self.assertEqual(hud.sidebar_task(pane, None, {}, socket_path, 1), "#83 · EP URL · 외부 대기")
-            self.assertEqual(hud.sidebar_task({**pane, "terminal_id": "term_2"}, None, {}, socket_path, 1), "작업 미확인")
-            self.assertEqual(hud.sidebar_task(pane, None, {}, socket_path, 2), "작업 미확인")
+            self.assertEqual(hud.sidebar_task({**pane, "terminal_id": "term_2"}, None, {}, socket_path, 1), "")
+            self.assertEqual(hud.sidebar_task(pane, None, {}, socket_path, 2), "")
             hud.publish_sidebar_queue(socket_path, 1, pane, "codex", native, records + [{**records[0], "id": 84}])
-            self.assertEqual(hud.sidebar_task(pane, None, {}, socket_path, 1), "작업 미확인")
+            self.assertEqual(hud.sidebar_task(pane, None, {}, socket_path, 1), "")
             hud.publish_sidebar_queue(socket_path, 1, pane, "codex", native, [])
-            self.assertEqual(hud.sidebar_task(pane, None, {}, socket_path, 1), "작업 미확인")
+            self.assertEqual(hud.sidebar_task(pane, None, {}, socket_path, 1), "")
 
 
 class DisplayTests(unittest.TestCase):
@@ -458,6 +474,9 @@ class CompanyQueueProjectionTests(unittest.TestCase):
         stages = [("intake", "접수"), ("requirements", "요구 확인"), ("plan", "계획"),
                   ("test_design", "테스트 설계"), ("implement", "구현"), ("local_verify", "검증"),
                   ("report", "보고"), ("deploy", "배포"), ("requester_confirm", "확인")]
+        expected = [("intake", "접수"), ("plan", "계획"), ("test_design", "설계"),
+                    ("implement", "구현"), ("local_verify", "검증"), ("report", "보고"),
+                    ("deploy", "배포"), ("requester_confirm", "확인")]
         items = self.envelope["result"]["items"][:4]
         self.envelope["result"]["items"] = items
         for item, ident in zip(items, [2, 1, 3, 4]):
@@ -465,7 +484,8 @@ class CompanyQueueProjectionTests(unittest.TestCase):
             item.update(id=ident, business_status="in_progress", business_status_label="진행 중",
                         execution_status="queued", phase=None, owner={"tool": "codex", "conversation_id": "original-owner"},
                         parent_queue_id={1: 3, 4: 1}.get(ident), parent_title="부모 제목" if ident in (1, 4) else None,
-                        business_workflow={"version": 4, "schema_version": 2,
+                        business_workflow={"definition_id": "deployment-workflow", "version": 4,
+                                           "schema_version": 2, "execution_binding": False,
                                            "stages": [{"id": key, "label": label} for key, label in stages]},
                         business_current_stage={"id": current},
                         business_stage_statuses=[{"id": key, "status": "completed" if index < 4 else None,
@@ -477,18 +497,34 @@ class CompanyQueueProjectionTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in rows], [2, 1, 3, 4])
         for row, item in zip(rows, items):
             with self.subTest(ident=row["id"]):
-                states = (["completed"] * 4 + ["current", "neutral", "neutral", "neutral", "neutral"]
+                states = (["completed"] * 3 + ["current", "neutral", "neutral", "neutral", "neutral"]
                           if row["id"] in (1, 3) else
-                          ["completed"] * 4 + ["neutral", "current", "neutral", "neutral", "neutral"])
+                          ["completed"] * 3 + ["neutral", "current", "neutral", "neutral"])
                 self.assertEqual(row["workflow_flow"], [{"id": key, "label": label, "state": state}
-                                                       for (key, label), state in zip(stages, states)])
+                                                       for (key, label), state in zip(expected, states)])
+                self.assertEqual(row["business_current_stage"]["current_position"], 4 if row["id"] in (1, 3) else 5)
+                self.assertEqual(row["business_current_stage"]["total_stages"], 8)
+                self.assertEqual(row["business_workflow"], item["business_workflow"])
                 self.assertEqual(row["business_stage_statuses"], item["business_stage_statuses"])
                 self.assertEqual((row["parent_queue_id"], row["parent_title"]),
                                  (item["parent_queue_id"], item["parent_title"]))
                 self.assertEqual((row["execution_status"], row["queue_status"], row["phase"]), ("queued", "queued", None))
         self.assertEqual(json.dumps(self.envelope, sort_keys=True), before)
         items[0]["business_stage_statuses"].append({"id": "local_verify", "status": "completed"})
-        self.assertEqual(hud.company_queue_projection(self.envelope)["records"][0]["workflow_flow"][5]["state"], "current")
+        self.assertEqual(hud.company_queue_projection(self.envelope)["records"][0]["workflow_flow"][4]["state"], "current")
+        del items[1]["business_stage_statuses"][2]
+        self.assertEqual(hud.company_queue_projection(self.envelope)["records"][1]["workflow_flow"][1]["state"], "neutral")
+
+        already_current = items[0]
+        already_current["business_workflow"].update(
+            version=5, stages=[{"id": key, "label": label} for key, label in expected])
+        already_current["business_current_stage"].update(label="검증", current_position=5, total_stages=8)
+        already_current["business_stage_statuses"] = [
+            {"id": "plan", "status": "completed"},
+        ]
+        result = hud.company_queue_projection(self.envelope)["records"][0]
+        self.assertEqual(result["business_current_stage"], already_current["business_current_stage"])
+        self.assertEqual(result["workflow_flow"][1], {"id": "plan", "label": "계획", "state": "completed"})
 
     def test_hierarchy_metadata_preserves_api_order_visible_and_hidden_parent_context(self):
         # SCN-COMPANY-HIERARCHY-01: 정렬·부모 재구성 없이 API 표시 계층을 보존한다.
@@ -562,6 +598,23 @@ class CompanyQueueProjectionTests(unittest.TestCase):
         self.assertTrue(result["company_api"]["contract_ready"])
         self.assertTrue(result["company_api"]["api_ready"])
         self.assertTrue(result["read_only"])
+
+    def test_new_progress_contract_keeps_percent_with_incomplete_source_and_rejects_bad_values(self):
+        # D9/Q3: complete=false는 원천 하위 목록 미확정 표식일 뿐 percent를 막지 않는다.
+        snapshot = self.envelope["result"]
+        snapshot["items"][0]["progress"] = {"numerator": 2, "denominator": 5, "percent": 40, "complete": False}
+        result = hud.company_queue_projection(self.envelope)
+        self.assertEqual(result["records"][0]["progress"],
+                         {"numerator": 2, "denominator": 5, "percent": 40, "complete": False})
+        for invalid in ({"numerator": 0, "denominator": 0, "percent": 0, "complete": True},
+                        {"numerator": 1, "denominator": 2, "percent": 120, "complete": False},
+                        {"numerator": 1, "denominator": 2, "percent": "50", "complete": False},
+                        {"numerator": 1, "denominator": 2, "percent": True, "complete": False},
+                        {"numerator": 1, "denominator": 2, "percent": None, "complete": True}):
+            with self.subTest(progress=invalid):
+                snapshot["items"][0]["progress"] = invalid
+                with self.assertRaises(ValueError):
+                    hud.company_queue_projection(self.envelope)
 
     def test_current_bridge_only_consumes_an_explicit_envelope(self):
         context = {"state": "parent_unbound"}

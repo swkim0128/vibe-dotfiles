@@ -259,11 +259,16 @@ def publish_sidebar_queue(socket_path, generation, parent, harness, native, reco
 
 
 def sidebar_task(pane, module, monitors, socket_path=None, generation=None):
-    fallback = "작업 미확인"
+    if pane.get("agent_status") != "working":
+        return ""
+    fallback = ""
     # A native title is display text only; it never supplies a role or identity.
     title = pane.get("terminal_title_stripped") or pane.get("terminal_title") or ""
     if pane.get("agent") == "codex" and len(title.split(" | ")) == 4:
-        fallback = short_title(title.rsplit(" | ", 1)[1]) or fallback
+        task = title.rsplit(" | ", 1)[1].strip()
+        if task not in ("작업 미확인", "작업 제목 미확인", "모델 미확인") and not re.fullmatch(
+                r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", task):
+            fallback = short_title(task)
     if not pane.get("foreground_cwd") or pane["foreground_cwd"] != pane["cwd"]:
         return fallback
     try:
@@ -528,6 +533,59 @@ def subagents(scope):
 COMPANY_QUEUE_API_VERSION = "company-queue/v1"
 QUEUE_API_VERSION = "queue/v1"
 
+COMMON_STAGE_LABELS = {
+    "intake": "접수", "plan": "계획", "test_design": "설계", "implement": "구현",
+    "local_verify": "검증", "report": "보고", "deploy": "배포", "requester_confirm": "확인",
+}
+LEGACY_STAGE_PREFIX = ("intake", "requirements", "plan", "test_design", "implement")
+LEGACY_DEPLOY_STAGES = LEGACY_STAGE_PREFIX + (
+    "local_verify", "deploy_prepare", "deploy", "request_review", "requester_confirm",
+)
+LEGACY_STAGE_ORDERS = {
+    ("common-workflow", 1): LEGACY_STAGE_PREFIX + ("verify", "report"),
+    ("common-workflow", 2): LEGACY_DEPLOY_STAGES,
+    ("common-workflow", 3): LEGACY_DEPLOY_STAGES,
+    ("deployment-workflow", 1): LEGACY_DEPLOY_STAGES,
+    ("deployment-workflow", 2): LEGACY_DEPLOY_STAGES,
+    ("deployment-workflow", 3): LEGACY_DEPLOY_STAGES,
+    ("deployment-workflow", 4): LEGACY_STAGE_PREFIX + (
+        "local_verify", "report", "deploy", "requester_confirm",
+    ),
+}
+LEGACY_STAGE_ALIASES = {
+    "requirements": "plan", "verify": "local_verify", "deploy_prepare": "deploy",
+    "request_review": "requester_confirm",
+}
+
+
+def queue_stage_display(workflow, current, completed_ids):
+    """Present known legacy definitions in the common order without changing API evidence."""
+    stage_specs = workflow.get("stages", []) if isinstance(workflow, dict) else []
+    stages = [(stage["id"], stage["label"]) for stage in stage_specs if isinstance(stage, dict)
+              and isinstance(stage.get("id"), str) and isinstance(stage.get("label"), str)]
+    current_id = current.get("id") if isinstance(current, dict) else None
+    expected = None
+    if (isinstance(workflow, dict) and workflow.get("execution_binding") is False
+            and workflow.get("schema_version") in (None, 2)
+            and isinstance(workflow.get("definition_id"), str) and type(workflow.get("version")) is int):
+        expected = LEGACY_STAGE_ORDERS.get((workflow["definition_id"], workflow["version"]))
+    if expected is not None and len(stages) == len(stage_specs) and tuple(key for key, _ in stages) == expected:
+        # A merged display stage is complete only when every source stage is explicit.
+        sources = {key: set() for key in COMMON_STAGE_LABELS}
+        for key in expected:
+            sources[LEGACY_STAGE_ALIASES.get(key, key)].add(key)
+        completed_ids = {key for key, members in sources.items() if members and members <= completed_ids}
+        if isinstance(current_id, str) and current_id in expected:
+            current_id = LEGACY_STAGE_ALIASES.get(current_id, current_id)
+            current = dict(current, id=current_id, label=COMMON_STAGE_LABELS[current_id],
+                           current_position=list(COMMON_STAGE_LABELS).index(current_id) + 1,
+                           total_stages=len(COMMON_STAGE_LABELS))
+        stages = COMMON_STAGE_LABELS.items()
+    flow = [{"id": key, "label": label,
+             "state": "current" if key == current_id else "completed" if key in completed_ids else "neutral"}
+            for key, label in stages]
+    return flow, current
+
 
 def queue_projection(envelope, *, company_compat=False):
     """Project one server-ordered queue without inferring business metadata."""
@@ -572,14 +630,16 @@ def queue_projection(envelope, *, company_compat=False):
         if parent is not None and (type(parent) is not int or not isinstance(item.get("parent_title"), str)):
             raise ValueError("company parent contract unavailable")
         progress = item.get("progress")
+        # D9: percent is the server value whenever denominator > 0; complete=false only marks an
+        # incomplete source child list. Older servers sent complete=false with percent null; keep both.
         if (progress is not None or company_compat) and (not isinstance(progress, dict)
                 or any(type(progress.get(key)) is not int or progress[key] < 0
                        for key in ("numerator", "denominator"))
                 or type(progress.get("complete")) is not bool
-                or (progress["complete"] is False and progress.get("percent") is not None)
                 or (progress["denominator"] == 0 and progress.get("percent") is not None)
-                or (progress["denominator"] > 0 and progress["complete"] is True and
-                    (type(progress.get("percent")) not in (int, float) or not 0 <= progress["percent"] <= 100))):
+                or (progress.get("percent") is not None and
+                    (type(progress["percent"]) not in (int, float) or not 0 <= progress["percent"] <= 100))
+                or (progress["denominator"] > 0 and progress["complete"] is True and progress.get("percent") is None)):
             raise ValueError("company child progress contract unavailable")
         if company_compat and status in ("done", "cancelled"):
             continue
@@ -592,22 +652,16 @@ def queue_projection(envelope, *, company_compat=False):
                       state=record["business_status_label"],
                       queue_status=item.get("execution_status"), stage=item.get("phase"),
                       needs_review=status == "confirmation_wait")
-        workflow = item.get("business_workflow")
-        stages = workflow.get("stages", []) if isinstance(workflow, dict) else []
-        current = item.get("business_current_stage")
-        current_id = current.get("id") if isinstance(current, dict) else None
-        if not company_compat:
-            record["stage"] = current_id
         stage_statuses = item.get("business_stage_statuses", [])
         if not isinstance(stage_statuses, list):
             raise ValueError("company stage statuses contract unavailable")
         completed_ids = {entry["id"] for entry in stage_statuses if isinstance(entry, dict)
                          and isinstance(entry.get("id"), str) and entry.get("status") == "completed"}
-        record["workflow_flow"] = [{"id": stage["id"], "label": stage["label"],
-                                    "state": "current" if current_id is not None and stage["id"] == current_id
-                                    else "completed" if stage["id"] in completed_ids else "neutral"}
-                                   for stage in stages if isinstance(stage, dict)
-                                   and isinstance(stage.get("id"), str) and isinstance(stage.get("label"), str)]
+        record["workflow_flow"], current = queue_stage_display(item.get("business_workflow"),
+                                                              record["business_current_stage"], completed_ids)
+        record["business_current_stage"] = current
+        if not company_compat:
+            record["stage"] = current.get("id") if isinstance(current, dict) else None
         record["importance_label"] = "중요" if item.get("important") is True else "비중요" if item.get("important") is False else ""
         user_input = item.get("latest_user_input")
         try:

@@ -66,21 +66,22 @@ description = "하단 상태 TUI 열기·닫기"
 switch_ascii_input_source_in_prefix = true
 
 [ui]
-window_title = "Vibe 오퍼레이션"
+window_title = "Vibe 오퍼레이션 | {terminal_title}"
 confirm_close = true
 pane_borders = "always"
 pane_outer_borders = true
 tab_bar_position = "bottom"
 tab_bar_right_separator = " · "
 tab_bar_right = [
-  { type = "command", command = "~/.config/herdr/vibe-herdr status --sidebar-only", interval_seconds = 5, timeout_seconds = 4 },
+#   { type = "command", command = """/opt/homebrew/bin/herdr pane list | /usr/bin/jq -r '.result.panes[] | select(.focused) | .terminal_title_stripped // .label // empty'""", interval_seconds = 5, timeout_seconds = 4 },
+#   { type = "command", command = "~/.config/herdr/vibe-herdr status --sidebar-only", interval_seconds = 5, timeout_seconds = 4 },
 ]
 
 status_indicators = "symbols"
 [ui.sidebar.agents]
 rows = [
   ["state_icon", { token = "tab", fg = "#f5f5ff", bold = true }],
-  [{ token = "$project_name", fg = "#f5f5ff", bold = true }],
+  ["terminal_title_stripped"],
 ]
 
 [ui.sidebar.spaces]

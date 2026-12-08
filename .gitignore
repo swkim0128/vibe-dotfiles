@@ -12,6 +12,8 @@ prompts.bak/
 /vibe-tools/cmux-no-workspace.local.txt
 # cmux 설정 저장 중 사용하는 로컬 잠금 파일
 /cmux/*.cmux-write.lock
-# 설치기가 하네스 정본으로 연결하는 기기별 helper 심링크
-/vibe-tools/test_terminal_runtime.py
-/vibe-tools/verify-terminal-runtime.sh
+# vibe 실행 런타임 — 정본은 vibe-ai-config scripts/terminal-suite (2026-12-08 이관).
+# vibe-ai-config 설치기가 ~/.config/vibe-tools(= 이 디렉터리) 안에 링크로 공급한다.
+/vibe-tools/vibe-terminal.sh
+/vibe-tools/vibe_terminal.py
+/vibe-tools/terminal-backends.json

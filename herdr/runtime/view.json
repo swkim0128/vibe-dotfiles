@@ -19,7 +19,18 @@
     },
     "colors": {"heading": "1;36", "selected": "7", "current": "1;36", "completed": "32", "pending": "33", "failed": "1;31", "neutral": "90", "detail": "0"},
     "stage_labels": {},
-    "detail_sections": ["identity", "workflow", "current_stage", "user_report", "connection"]
+    "detail_sections": ["identity", "workflow", "current_stage", "user_report", "connection"],
+    "progress": {"drop_order": ["incomplete", "ratio"], "manual_priority_mark": "↑"}
+  },
+  "names": {
+    "interval_seconds": 30,
+    "rpc_timeout_ms": 800,
+    "exec_timeout_seconds": 4,
+    "exec_commands": [["vibe", "terminal", "exec-tabs"], ["vibe-terminal", "exec-tabs"]],
+    "tab_prefixes": ["작업 · ", "exec · "],
+    "exec_prefix": "exec · ",
+    "color": "1;35",
+    "model_patterns": ["(?i)\\bgpt-?\\d", "(?i)\\bo[134](?:-mini|-pro)?\\b", "(?i)\\bcodex-(?:mini|max)\\b", "(?i)\\bclaude[- ](?:opus|sonnet|haiku)", "(?i)\\b(?:opus|sonnet|haiku)[- ]?\\d", "(?i)\\bgemini[- ]?\\d"]
   },
   "actions": {
     "buttons": [
