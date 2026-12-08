@@ -46,14 +46,14 @@ function gbd() {
 # AI 하네스의 별도 설치기가 등록한다.
 # (해당 install.sh 가 ~/.zshrc 에 source 라인을 멱등 추가)
 
-# 현재 터미널 문맥을 기존 런처가 시작별로 전달한다.
+# 터미널에서는 런처가 Herdr 역할을 판정하고 사용자가 입력한 인자를 함께 전달한다.
 unalias codex 2>/dev/null
 function codex() {
-  if (( $+commands[vibe] )); then
+  if [[ -t 0 && -t 1 ]] && (( $+commands[vibe] )); then
     command vibe terminal launch codex "$@"
-  else
-    command codex "$@"
+    return $?
   fi
+  command codex "$@"
 }
 
 # ── cmux per-project 워크스페이스 런처 ────────────────
@@ -83,3 +83,21 @@ function tools() {
   local cmd="${selected%%:*}"
   [[ -n "$cmd" ]] && eval "$cmd"
 }
+
+# ── Herdr 작업·exec 패널의 셸 제목 고정 ─────────────────
+# Herdr 패널 label이 `작업 · `·`exec · `으로 시작하는 대화형 셸에서만 자동 제목을 끄고
+# 제목을 label로 고정한다(셸을 다시 시작해도 유지). Herdr 밖·label 없는 셸·조회 실패는
+# 기존 동작 그대로다. label 조회는 셸 시작 때 1회, 1초 제한이다.
+if [[ -o interactive && -n "${HERDR_PANE_ID:-}" ]] && (( $+commands[herdr] && $+commands[jq] && $+commands[perl] )); then
+  () {
+    local label
+    label=$(perl -e 'alarm 1; exec @ARGV' herdr pane get "$HERDR_PANE_ID" 2>/dev/null \
+      | jq -r '.result.pane.label // empty' 2>/dev/null)
+    [[ "$label" == "작업 · "?* || "$label" == "exec · "?* ]] || return 0
+    typeset -g DISABLE_AUTO_TITLE=true VIBE_HERDR_PANE_TITLE="$label"
+    function _vibe_herdr_pane_title() { print -rn -- $'\e]0;'"$VIBE_HERDR_PANE_TITLE"$'\a'; }
+    autoload -Uz add-zsh-hook
+    add-zsh-hook precmd _vibe_herdr_pane_title
+    _vibe_herdr_pane_title
+  }
+fi

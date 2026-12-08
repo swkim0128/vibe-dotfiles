@@ -83,7 +83,7 @@ tmux -L verifytest kill-server
 
 본 레포에 추가 금지: AI 스킬·에이전트·커맨드·`CLAUDE-*.md` 신설·Claude Code 훅·`settings.work.json`. 이런 자산은 별도 AI 하네스 레포로 분리.
 
-**책임과 공개 명령**: `vibe-tools/`의 사용자 설정 데이터·워커·cmux 런처와 일반 터미널 실행기(`vibe-terminal.sh`, `terminal_runtime.py`, `terminal-backends.json`, `ghostty-open.applescript`)는 본 레포가 소유한다. `vibe-terminal`은 터미널 선택·일반 작업공간·실행 셸을 제공하고 `~/.local/bin/vibe-terminal`로 배포한다. AI 지침·위임·큐·모델 실행·용어 지도는 외부 하네스의 `vibe`가 제공한다. 서로의 소스 파일을 링크하거나 읽지 않고 공개 CLI로만 연동한다. 하네스가 없으면 일반 터미널 기능은 그대로 동작하며 AI 시작은 설치된 CLI를 직접 실행한다. 공개 계약은 [`docs/terminal-cli.md`](docs/terminal-cli.md)를 따른다.
+**책임과 공개 명령**: `vibe-tools/`의 사용자 설정 데이터(프로젝트 목록·선택 파일·명령 목록)·워커·cmux 런처는 본 레포가 소유한다. `vibe-terminal` 실행기·정의 파일·테스트의 정본은 2026-12-08 vibe-ai-config `scripts/terminal-suite/`로 통합됐고, 그 설치기가 `~/.local/bin/vibe-terminal`과 `~/.config/vibe-tools`의 런타임 링크 3개(`.gitignore` 제외)를 공급한다. AI 지침·위임·큐·모델 실행·용어 지도도 같은 하네스의 `vibe`가 제공한다. 본 레포 코드는 하네스 소스를 import하지 않고 `~/.config/vibe-tools`의 링크·공개 CLI로만 쓴다. 공개 계약은 vibe-ai-config `docs/terminal-cli.md`(이관 안내: [`docs/terminal-cli.md`](docs/terminal-cli.md))를 따른다.
 
 - 개인 주간 정리 워커 `personal_weekly_worker.sh` + `com.swkim0128.personal-weekly.plist`(일요일 22:00, Codex `codex exec` 실행, 초안 + KPT 회고 — 다음 주 계획은 `/personal 주간루틴` 수동)도 보관.
 - cmux 목록의 머신 로컬 오버레이 `*.local.txt` (`cmux-projects.local.txt`, `cmux-ops.local.txt`) 는 **비커밋**(gitignore) — 회사 경로 등 머신별 항목은 여기에만 등록.

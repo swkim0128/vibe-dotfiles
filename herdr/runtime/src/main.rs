@@ -22,6 +22,7 @@ mod actions;
 mod slack_mentions;
 mod ace_inbox;
 mod completion_alert;
+mod names;
 
 fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String> {
     let mut child = Command::new(program)
@@ -138,7 +139,13 @@ fn validate_view(config: &Value) -> Result<()> {
     if !queue["stage_labels"].as_object().is_some_and(|labels| labels.values().all(Value::is_string)) {
         return Err("view.json: stage_labels는 문자열 매핑이어야 합니다".into());
     }
-    Ok(())
+    let progress = &queue["progress"];
+    if !progress.is_null() && (!progress["drop_order"].is_null() && !progress["drop_order"].as_array().is_some_and(|items|
+            items.iter().all(|item| matches!(item.as_str(), Some("incomplete" | "ratio"))))
+        || !progress["manual_priority_mark"].is_null() && !progress["manual_priority_mark"].is_string()) {
+        return Err("view.json: queue.progress.drop_order는 incomplete·ratio 배열, manual_priority_mark는 문자열이어야 합니다".into());
+    }
+    names::validate(&config["names"])
 }
 
 fn load_view() -> Result<Value> {
@@ -1073,12 +1080,32 @@ fn company_relation(record: &Value) -> String {
     if let Some(parent) = record["parent_queue_id"].as_i64() {
         return format!("하위 · 상위 #{parent} {}", plain(&string(record, "parent_title"), 20));
     }
+    company_progress(record, usize::MAX, &Value::Null).unwrap_or_else(|| "상위 · —".into())
+}
+
+/// 상위 행 진행률(Q3·D9). 서버 값만 표시한다: denominator 0·percent null은 `—`,
+/// complete=false는 원천 하위 목록 미확정 표식일 뿐 percent를 가리지 않는다.
+/// 폭이 모자라면 `queue.progress.drop_order` 순서로 덜어 내고, 그래도 넘치면 None.
+fn company_progress(record: &Value, width: usize, template: &Value) -> Option<String> {
+    if record["parent_queue_id"].as_i64().is_some() || !record["progress"].is_object() { return None; }
     let progress = &record["progress"];
-    if progress["percent"].is_null() {
-        "상위 · 하위 진행 —".into()
-    } else {
-        format!("상위 · 하위 진행 {}% ({}/{})", progress["percent"], progress["numerator"], progress["denominator"])
+    let denominator = progress["denominator"].as_u64().unwrap_or(0);
+    let Some(percent) = progress["percent"].as_f64().filter(|_| denominator > 0) else {
+        return ("상위 · —".width() <= width).then(|| "상위 · —".into());
+    };
+    let mut parts = vec![("ratio", format!("{}/{denominator}", progress["numerator"].as_u64().unwrap_or(0)))];
+    parts.push(("percent", format!("{percent:.0}%")));
+    if progress["complete"] == false { parts.push(("incomplete", "· 하위 목록 미확정".into())); }
+    let default_order = json!(["incomplete", "ratio"]);
+    let order = template["progress"]["drop_order"].as_array().unwrap_or_else(|| default_order.as_array().unwrap());
+    let compose = |parts: &[(&str, String)]| format!("상위 · {}", parts.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join(" "));
+    let mut text = compose(&parts);
+    for key in order.iter().filter_map(Value::as_str) {
+        if text.width() <= width { break; }
+        parts.retain(|(name, _)| *name != key);
+        text = compose(&parts);
     }
+    (text.width() <= width).then_some(text)
 }
 
 fn company_priority(record: &Value) -> &str {
@@ -1106,25 +1133,46 @@ fn company_table_row(cells: [&str; 5], width: usize, template: &Value, classific
 }
 
 fn company_queue_row(record: &Value, width: usize, template: &Value, parent_outside_page: bool) -> String {
-    let depth = record["display_depth"].as_u64().unwrap_or(0);
-    let branch = if depth == 0 { String::new() }
-        else { format!("{}{}↳ ", "  ".repeat(depth.min(3).saturating_sub(1) as usize), if depth > 3 { "…" } else { "" }) };
+    // D8: 서버 평면 목록을 그대로 쓴다. 하위 행은 깊이와 무관하게 `↳` 한 단계로만 표시하고,
+    // 기존 서버의 display_depth가 오면 그 값(0/양수)을 따른다.
+    let child = match record["display_depth"].as_u64() {
+        Some(depth) => depth > 0,
+        None => record["parent_queue_id"].as_i64().is_some(),
+    };
+    let branch = if child { "↳ " } else { "" };
+    let mark = if record["manual_priority"] == "first" {
+        format!("{} ", template["progress"]["manual_priority_mark"].as_str().unwrap_or("↑"))
+    } else { String::new() };
     let context = if record["display_parent_hidden"] == true {
         record["ancestor_context"].as_array().and_then(|ancestors| ancestors.last())
             .and_then(|ancestor| ancestor["id"].as_i64()).map(|id| format!(" [조상 #{id}]"))
     } else if parent_outside_page {
-        record["display_parent_queue_id"].as_i64().map(|id| format!(" [상위 #{id}]"))
+        record["display_parent_queue_id"].as_i64().or_else(|| record["parent_queue_id"].as_i64()).map(|id| format!(" [상위 #{id}]"))
     } else { None };
-    let title = format!("{branch}#{}{} {}", record["id"], context.unwrap_or_default(), string(record, "text"));
-    let state = record["business_status_label"].as_str().unwrap_or("—");
-    let parent = record["parent_queue_id"].as_i64().map(|id| format!("#{id} {}", string(record, "parent_title"))).unwrap_or_else(|| "—".into());
     let classification = template["columns"]["classification"].as_u64().unwrap_or(6) as usize;
     let fixed = ["state","importance","parent"].iter().map(|key| template["columns"][key].as_u64().unwrap_or(0) as usize).sum::<usize>() + classification + 19;
-    let flow_width = if template["columns"]["context"] == false || width < fixed + 25 {
+    let compact = template["columns"]["context"] == false || width < fixed + 25;
+    let title_max = template["columns"]["title_max"].as_u64().unwrap_or(42) as usize;
+    let (title_width, flow_width) = if compact {
         let state = template["columns"]["state"].as_u64().unwrap_or(9) as usize;
-        let title_width = (width.saturating_sub(state + classification + 13) / 2).min(template["columns"]["title_max"].as_u64().unwrap_or(42) as usize);
-        width.saturating_sub(state + classification + 13 + title_width)
-    } else { width - fixed - ((width - fixed) / 2).min(template["columns"]["title_max"].as_u64().unwrap_or(42) as usize) };
+        let title_width = (width.saturating_sub(state + classification + 13) / 2).min(title_max);
+        (title_width, width.saturating_sub(state + classification + 13 + title_width))
+    } else {
+        let title_width = ((width - fixed) / 2).min(title_max);
+        (title_width, width - fixed - title_width)
+    };
+    let head = format!("{branch}{mark}#{}{}", record["id"], context.unwrap_or_default());
+    // 직접 부모 열이 없는 배치에서는 하위가 있는 상위 행만 제목 칸에 진행률을 붙인다(제목 8칸 이상 보존).
+    let progress = (compact && record["progress"]["denominator"].as_u64().is_some_and(|count| count > 0))
+        .then(|| company_progress(record, title_width.saturating_sub(head.width() + 4 + 8), template)).flatten()
+        .map(|text| format!(" [{text}]")).unwrap_or_default();
+    let title = format!("{head}{progress} {}", string(record, "text"));
+    let state = record["business_status_label"].as_str().unwrap_or("—");
+    let parent_width = template["columns"]["parent"].as_u64().unwrap_or(24) as usize;
+    let parent = record["parent_queue_id"].as_i64().map(|id| format!("#{id} {}", string(record, "parent_title")))
+        .or_else(|| record["progress"]["denominator"].as_u64().is_some_and(|count| count > 0)
+            .then(|| company_progress(record, parent_width, template)).flatten())
+        .unwrap_or_else(|| "—".into());
     let current = record["business_current_stage"]["id"].as_str()
         .or_else(|| record["workflow_flow"].as_array()?.iter().find(|stage| stage["state"] == "current")?["id"].as_str());
     let labels = record["workflow_flow"]
@@ -1175,6 +1223,7 @@ fn company_queue_page(task: &Value, width: usize, height: usize, selected: Optio
     let page = &records[first..records.len().min(first + limit)];
     page.iter().map(|record| {
         let parent_outside_page = record["display_parent_queue_id"].as_i64()
+            .or_else(|| record.get("display_parent_queue_id").is_none().then(|| record["parent_queue_id"].as_i64()).flatten())
             .is_some_and(|parent| !page.iter().any(|row| row["id"].as_i64() == Some(parent)));
         (record["id"].as_i64().unwrap_or(0), company_queue_row(record, width, template, parent_outside_page))
     }).collect()
@@ -1342,7 +1391,8 @@ mod queue_display_tests {
         let page = company_queue_page(&task, 169, 20, Some(4), &style["queue"]);
         assert_eq!(page.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![2, 3, 1, 4, 10, 11]);
         assert!(page[0].1.contains("│ #2 ") && page[1].1.contains("│ #3 "));
-        assert!(page[2].1.contains("│ ↳ #1 ") && page[3].1.contains("│   ↳ #4 "));
+        // D8: 깊이와 무관하게 `↳` 한 단계만 쓴다.
+        assert!(page[2].1.contains("│ ↳ #1 ") && page[3].1.contains("│ ↳ #4 "));
         assert!(page.iter().all(|(_, row)| !row.contains("[상위")));
         for id in [2, 3, 1, 4, 10, 11, 12, 13] {
             let mut selected = Some(id);
@@ -1371,7 +1421,7 @@ mod queue_display_tests {
         assert_eq!(hidden["parent_queue_id"], 1);
         hidden["display_depth"] = json!(99);
         hidden["text"] = json!("아주 긴 한글 제목🙂".repeat(30));
-        assert!(company_queue_row(&hidden, 169, &style["queue"], false).contains("…↳ #4"));
+        assert!(company_queue_row(&hidden, 169, &style["queue"], false).contains("│ ↳ #4 [조상 #1]"));
         for width in [0, 1, 24, 40, 80, 169] {
             let row = company_queue_row(&hidden, width, &style["queue"], false);
             assert!(row.width() <= width && !row.contains('\n'));
@@ -1444,10 +1494,10 @@ mod queue_display_tests {
             "urgent":null,"important":true,"importance_label":"중요","parent_queue_id":null,
             "progress":{"numerator":2,"denominator":3,"percent":66.7}});
         assert_eq!(company_priority(&parent), "중요");
-        assert_eq!(company_relation(&parent), "상위 · 하위 진행 66.7% (2/3)");
+        assert_eq!(company_relation(&parent), "상위 · 2/3 67%");
         let empty = json!({"progress":{"numerator":0,"denominator":0,"percent":null}});
-        assert_eq!(company_relation(&empty), "상위 · 하위 진행 —");
-        assert_eq!(company_relation(&json!({"progress":{"numerator":0,"denominator":2,"percent":null,"complete":false}})), "상위 · 하위 진행 —");
+        assert_eq!(company_relation(&empty), "상위 · —");
+        assert_eq!(company_relation(&json!({"progress":{"numerator":0,"denominator":2,"percent":null,"complete":false}})), "상위 · —");
         let mut child = json!({"id":4,"text":"하위 제목","parent_queue_id":20,
             "parent_title":"긴 상위 제목🙂".repeat(30),"urgent":true,"important":false});
         for label in ["대기", "진행 중", "확인 대기", "조건 대기", "보류", "완료", "취소"] {
@@ -1465,6 +1515,81 @@ mod queue_display_tests {
             assert!(row.find("#4").unwrap() < row.find("취소").unwrap());
             if width >= 80 { assert!(!company_queue_row(&child, width, &test_view()["queue"], false).contains("#20")); }
         }
+    }
+
+    #[test]
+    fn parent_progress_follows_new_contract_and_view_drop_order() -> Result<()> {
+        // Q3·D9: 서버 progress 원값만 표시하고 좁으면 view.json drop_order로 덜어 낸다.
+        let style = test_view();
+        let mut parent = json!({"id":20,"text":"상위 업무","business_status_label":"진행 중","parent_queue_id":null,
+            "progress":{"numerator":2,"denominator":5,"percent":40,"complete":true}});
+        assert_eq!(company_relation(&parent), "상위 · 2/5 40%");
+        assert!(company_queue_row(&parent, 169, &style["queue"], false).contains("│ #20 [상위 · 2/5 40%] 상위 업무"));
+        parent["progress"]["complete"] = json!(false);
+        assert_eq!(company_relation(&parent), "상위 · 2/5 40% · 하위 목록 미확정");
+        assert!(company_queue_row(&parent, 169, &style["queue"], false).contains("│ #20 [상위 · 2/5 40%] 상위 업무"));
+        assert!(company_queue_row(&parent, 80, &style["queue"], false).contains("│ #20 [상위 · 40%] "));
+        let narrow = company_queue_row(&parent, 60, &style["queue"], false);
+        assert!(narrow.contains("│ #20 상위") && !narrow.contains("[상위"));
+        for width in [0, 1, 24, 40, 60, 80, 169] {
+            assert!(company_queue_row(&parent, width, &style["queue"], false).width() <= width);
+        }
+        let mut wide = style["queue"].clone();
+        wide["columns"]["context"] = json!(true);
+        let row = company_queue_row(&parent, 240, &wide, false);
+        assert_eq!(row.split('│').nth(5).unwrap().trim(), "상위 · 2/5 40%");
+        assert!(!row.split('│').nth(1).unwrap().contains("[상위"));
+        wide["columns"]["parent"] = json!(40);
+        assert_eq!(company_queue_row(&parent, 240, &wide, false).split('│').nth(5).unwrap().trim(), "상위 · 2/5 40% · 하위 목록 미확정");
+        wide["columns"]["parent"] = json!(24);
+        wide["progress"]["drop_order"] = json!(["ratio"]);
+        assert_eq!(company_queue_row(&parent, 240, &wide, false).split('│').nth(5).unwrap().trim(), "—");
+        parent["progress"] = json!({"numerator":0,"denominator":3,"percent":null,"complete":false});
+        assert!(company_queue_row(&parent, 169, &style["queue"], false).contains("#20 [상위 · —] "));
+        parent["progress"] = json!({"numerator":0,"denominator":0,"percent":null,"complete":true});
+        assert!(!company_queue_row(&parent, 169, &style["queue"], false).contains("[상위"));
+        assert_eq!(company_relation(&parent), "상위 · —");
+        let mut invalid = test_view();
+        invalid["queue"]["progress"]["drop_order"] = json!(["title"]);
+        assert!(validate_view(&invalid).is_err());
+        validate_view(&test_view())?;
+        Ok(())
+    }
+
+    #[test]
+    fn flat_server_order_marks_children_once_and_manual_priority_without_reordering() -> Result<()> {
+        // D8: 서버 평면 목록을 재정렬하지 않고 하위는 `↳`·직접 부모로만, manual_priority는 표식만.
+        let records = json!([
+            {"id":30,"text":"사용자 지정","business_status_label":"대기","manual_priority":"first"},
+            {"id":4,"text":"하위 A","business_status_label":"진행 중","parent_queue_id":20,"parent_title":"상위"},
+            {"id":20,"text":"상위","business_status_label":"진행 중",
+                "progress":{"numerator":1,"denominator":2,"percent":50,"complete":true}},
+            {"id":5,"text":"하위 B","business_status_label":"대기","parent_queue_id":20,"parent_title":"상위"}]);
+        let task = json!({"state":"observed","view":"unified","read_only":true,"queue_api":{"api_ready":true},"total":4,"records":records});
+        let style = test_view();
+        let page = company_queue_page(&task, 169, 6, None, &style["queue"]);
+        assert_eq!(page.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![30, 4, 20, 5]);
+        assert!(page[0].1.contains("│ ↑ #30 사용자 지정"));
+        assert!(page[1].1.contains("│ ↳ #4 하위 A") && page[3].1.contains("│ ↳ #5 하위 B"));
+        assert!(page[2].1.contains("│ #20 [상위 · 1/2 50%] 상위"));
+        let next = company_queue_page(&task, 169, 1, Some(5), &style["queue"]);
+        assert!(next[0].1.contains("│ ↳ #5 [상위 #20] 하위 B"));
+        let mut wide = style["queue"].clone();
+        wide["columns"]["context"] = json!(true);
+        let row = company_queue_row(&task["records"][1], 240, &wide, false);
+        assert_eq!(row.split('│').nth(5).unwrap().trim(), "#20 상위");
+        Ok(())
+    }
+
+    #[test]
+    fn names_summary_uses_notification_row_only_when_space_remains() {
+        assert_eq!(names_notice_width("", 200), None);
+        let summary = "이름 불일치 2 · exec 분할 1";
+        let needed = summary.width() + 3;
+        assert_eq!(names_notice_width(summary, needed + 19), None);
+        assert_eq!(names_notice_width(summary, needed + 20), Some(20));
+        assert_eq!(names_notice_width(summary, 200), Some(200 - needed));
+        assert_eq!(test_view()["queue"]["max_rows"], 6);
     }
 
     #[test]
@@ -1538,7 +1663,7 @@ mod queue_display_tests {
             assert_eq!(row.split('│').nth(3).unwrap().trim(), expected);
             assert_eq!(row.split('│').nth(3).unwrap().width(), 8);
         }
-        assert!(page[2].1.contains("↳ #1 ") && page[3].1.contains("  ↳ #4 "));
+        assert!(page[2].1.contains("│ ↳ #1 ") && page[3].1.contains("│ ↳ #4 "));
         let general = &page[0].1;
         assert_eq!(general.split('│').nth(2).unwrap().trim(), "—");
         assert_eq!(general.split('│').nth(4).unwrap().trim(), "—");
@@ -1969,6 +2094,13 @@ mod frame_tests {
     }
 }
 
+/// T6: 이름·실행 탭 이상 요약은 알림 행 왼쪽에, 알림 20칸을 남길 수 있을 때만 붙인다.
+/// 붙이면 알림에 남는 폭을 돌려준다. 정상(빈 요약)이거나 좁으면 None이라 행을 차지하지 않는다.
+fn names_notice_width(summary: &str, width: usize) -> Option<usize> {
+    let needed = summary.width() + 3;
+    (!summary.is_empty() && width >= needed + 20).then(|| width - needed)
+}
+
 fn render_view(
     output: &mut impl Write,
     frame: &mut ViewFrame,
@@ -1978,18 +2110,23 @@ fn render_view(
     style: &Value,
     task: &Value,
     interaction: (&actions::Actions, usize, Option<(&Value, &mut usize)>, Option<i64>),
+    names_view: (&str, Option<(&Value, &mut usize, bool)>),
 ) -> Result<Vec<actions::Hit>> {
     use crossterm::{cursor, queue, terminal};
     let (actions, notification_offset, task_detail, selected) = interaction;
+    let (names_summary, names_detail) = names_view;
     let (width, height) = terminal::size()?;
     let mut rows = vec![Vec::new(); usize::from(height)];
     let summary = task_line(task, style);
     let subagents = task["subagent_summary"].as_str().unwrap_or(summary.as_str());
+    let names_color = style["names"]["color"].as_str().unwrap_or("1;35");
     let mut action_hits = Vec::new();
     if height >= 3 {
         let columns = usize::from(width);
         let body_height = height - 2;
-        if let Some((task, offset)) = task_detail {
+        if let Some((report, offset, refreshing)) = names_detail {
+            names::overlay(&mut rows, width, body_height, report, offset, refreshing)?;
+        } else if let Some((task, offset)) = task_detail {
             task_overlay(&mut rows, width, body_height, task, offset, selected, style)?;
         } else if actions.open {
             action_hits.extend(actions.overlay(&mut rows, width, body_height)?);
@@ -2000,6 +2137,10 @@ fn render_view(
         let system_width = unicode_width::UnicodeWidthStr::width(system.as_str());
         let notice_width = columns.saturating_sub(system_width + 3);
         let output = &mut rows[usize::from(height - 2)];
+        let notice_width = match names_notice_width(names_summary, notice_width) {
+            Some(remaining) => { write!(output, "\x1b[{names_color}m{names_summary}\x1b[0m · ")?; remaining }
+            None => notice_width,
+        };
         if notice_width >= 20 {
             write!(output, "\x1b[{}m{}\x1b[0m", string(style, "notifications"), plain(notifications, notice_width))?;
             queue!(output, cursor::MoveToColumn((columns - system_width) as u16))?;
@@ -2020,6 +2161,8 @@ fn render_view(
             write!(output, "{buttons}")?;
             action_hits.extend(hits);
         }
+    } else if let Some((report, offset, refreshing)) = names_detail {
+        names::overlay(&mut rows, width, height, report, offset, refreshing)?;
     } else if let Some((task, offset)) = task_detail {
         task_overlay(&mut rows, width, height, task, offset, selected, style)?;
     } else if actions.open {
@@ -2091,7 +2234,12 @@ fn render_view(
                 _ => return Err("unknown compact row".into()),
             };
             let output = &mut rows[usize::from(y)];
-            let mut text = plain(&text, if row == "notifications" { usize::from(notification_width) } else { width });
+            let mut notification_width = usize::from(notification_width);
+            if let Some(remaining) = names_notice_width(names_summary, notification_width).filter(|_| row == "notifications") {
+                write!(output, "\x1b[{names_color}m{names_summary}\x1b[0m · ")?;
+                notification_width = remaining;
+            }
+            let mut text = plain(&text, if row == "notifications" { notification_width } else { width });
             if row == "metrics_datetime" {
                 for (key, style_key) in [
                     ("sys_cpu", "cpu"),
@@ -2143,6 +2291,9 @@ fn view(args: &[String]) -> Result<()> {
     let mut subagent_pending: Option<Receiver<String>> = None;
     let mut subagents = "서브 TUI 연결 미확인".to_owned();
     let mut show_subagents = false;
+    let mut names = names::NameRefresh::new();
+    let mut names_open = false;
+    let mut names_offset = 0;
     struct Screen;
     impl Drop for Screen {
         fn drop(&mut self) {
@@ -2175,6 +2326,8 @@ fn view(args: &[String]) -> Result<()> {
             }
         }
         queue.poll(scope.as_mut(), &style, &mut task);
+        let parent_pane = scope.as_ref().and_then(|scope| scope["parent_pane"].as_str().map(str::to_owned));
+        names.poll(&style["names"], own_pane.as_deref(), parent_pane.as_deref());
         hide_confirmed(&mut task, &confirmed);
         if !task_open { detail_expanded = false; }
         task["expanded"] = json!(detail_expanded);
@@ -2204,11 +2357,13 @@ fn view(args: &[String]) -> Result<()> {
         let notices = if actions.message.is_empty() { notifications.clone() }
             else { format!("{} · {notifications}", actions.message) };
         notification_offset = notification_offset.min(notices.chars().count().saturating_sub(1));
-        let mut action_hits = render_view(&mut output, &mut frame, &values, &notices, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task))?;
+        let mut action_hits = render_view(&mut output, &mut frame, &values, &notices, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task),
+            (&names::summary(&names.report), names_open.then_some((&names.report, &mut names_offset, names.refreshing()))))?;
         let mut rendered_size = terminal::size()?;
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             let updated = queue.poll(scope.as_mut(), &style, &mut task);
+            let names_updated = names.poll(&style["names"], own_pane.as_deref(), parent_pane.as_deref());
             let action_updated = actions.poll();
             let subagent_updated = match subagent_pending.as_ref().map(Receiver::try_recv) {
                 Some(Ok(summary)) => {
@@ -2223,7 +2378,7 @@ fn view(args: &[String]) -> Result<()> {
                 }
                 _ => false,
             };
-            if updated || action_updated || subagent_updated {
+            if updated || names_updated || action_updated || subagent_updated {
                 if let Some((id, version)) = actions.take_confirmed_completion() {
                     confirmed.push((id, version));
                 }
@@ -2238,18 +2393,31 @@ fn view(args: &[String]) -> Result<()> {
                 if show_subagents { task["subagents"] = json!(subagents); }
                 let notice = if actions.message.is_empty() { notifications.clone() }
                     else { format!("{} · {notifications}", actions.message) };
-                action_hits = render_view(&mut output, &mut frame, &values, &notice, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task))?;
+                action_hits = render_view(&mut output, &mut frame, &values, &notice, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task),
+                    (&names::summary(&names.report), names_open.then_some((&names.report, &mut names_offset, names.refreshing()))))?;
                 rendered_size = terminal::size()?;
             }
             let wait = deadline.saturating_duration_since(Instant::now());
             if event::poll(if scope.is_some() || actions.busy() { wait.min(Duration::from_millis(75)) } else { wait })? {
                 let was_open = task_open;
                 match event::read()? {
+                    // T1: 이름 점검 상세. 열 때 즉시 한 번 다시 읽고, 이름·탭은 바꾸지 않는다.
+                    Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Esc && names_open => {
+                        names_open = false;
+                    }
+                    Event::Key(key) if key.kind == KeyEventKind::Press && matches!(key.code, KeyCode::Char('n' | 'ㅜ')) => {
+                        names_open = !names_open; names_offset = 0;
+                        if names_open { names.force(); task_open = false; actions.close(); }
+                    }
+                    Event::Key(key) if key.kind == KeyEventKind::Press && names_open && matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k' | 'ㅓ' | 'ㅏ')) => {
+                        names_offset = if matches!(key.code, KeyCode::Up | KeyCode::Char('k' | 'ㅏ')) { names_offset.saturating_sub(1) } else { names_offset.saturating_add(1) };
+                    }
+                    Event::Key(key) if names_open && !matches!(key.code, KeyCode::Char('t' | 'a' | 'q' | 'Q')) => (),
                     Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Esc && task_open => {
                         task_open = false;
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('t') => {
-                        task_open = !task_open; task_offset = 0; actions.close();
+                        task_open = !task_open; task_offset = 0; actions.close(); names_open = false;
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('c') && !actions.open => {
                         if !selection_owned(&task, selected_task) { actions.message = "선택 요청은 다른 배정 대화의 조회 항목입니다 · 원담당 대화에서 확인하세요".into(); }
@@ -2292,7 +2460,7 @@ fn view(args: &[String]) -> Result<()> {
                     Event::Resize(_, _) => {
                         // Redraw before accepting any click at the new terminal size.
                     }
-                    Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('a') => { task_open = false; actions.toggle(); },
+                    Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('a') => { task_open = false; names_open = false; actions.toggle(); },
                     Event::Key(_) if task_open => (),
                     Event::Key(key) if key.kind == KeyEventKind::Press && !actions.open && matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k' | 'ㅓ' | 'ㅏ')) => {
                         task_offset = 0;
@@ -2320,7 +2488,7 @@ fn view(args: &[String]) -> Result<()> {
                             if task_open && rendered_size.1 >= 3 && mouse.row == rendered_size.1 - 3
                                 && usize::from(mouse.column) < unicode_width::UnicodeWidthStr::width(COMPLETION_BUTTON) {
                                 if let Some(record) = completed_selection(&task, selected_task) { actions.confirm_completion(record, scope.as_ref()); }
-                            } else if !task_open && !actions.open && mouse.row >= 2 && mouse.row < rendered_size.1.saturating_sub(2) {
+                            } else if !task_open && !names_open && !actions.open && mouse.row >= 2 && mouse.row < rendered_size.1.saturating_sub(2) {
                                 let clicked = if matches!(task["view"].as_str(), Some("company" | "unified")) {
                                     company_queue_page(&task, usize::from(rendered_size.0), usize::from(rendered_size.1.saturating_sub(4)), selected_task, &style["queue"])
                                         .get(usize::from(mouse.row - 2)).map(|(id, _)| *id)
@@ -2333,7 +2501,7 @@ fn view(args: &[String]) -> Result<()> {
                                 }
                             } else if rendered_size.1 >= 3 && mouse.row == rendered_size.1 - 1
                                 && usize::from(mouse.column) < unicode_width::UnicodeWidthStr::width(TASK_DETAIL_BUTTON) {
-                                task_open = !task_open; task_offset = 0; actions.close();
+                                task_open = !task_open; task_offset = 0; actions.close(); names_open = false;
                             } else if let Some(hit) = action_hits.iter().find(|hit| hit.row == mouse.row && mouse.column >= hit.start && mouse.column < hit.end) {
                                 if let Some(index) = hit.action {
                                     if !selection_owned(&task, selected_task) { actions.message = "선택 요청은 조회 전용 · 연결 대화와 배정이 일치할 때 요청 버튼을 사용할 수 있습니다".into(); }
@@ -2362,7 +2530,8 @@ fn view(args: &[String]) -> Result<()> {
                 }
                 let notifications = if actions.message.is_empty() { notifications.clone() }
                     else { format!("{} · {notifications}", actions.message) };
-                action_hits = render_view(&mut output, &mut frame, &values, &notifications, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task))?;
+                action_hits = render_view(&mut output, &mut frame, &values, &notifications, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task),
+                    (&names::summary(&names.report), names_open.then_some((&names.report, &mut names_offset, names.refreshing()))))?;
                 rendered_size = terminal::size()?;
             }
         }
