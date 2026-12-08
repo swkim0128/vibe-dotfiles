@@ -80,8 +80,14 @@ if [[ -n "$bar" ]]; then
 fi
 
 if [[ -z "$bar" || "$mode" == ensure ]]; then
-  jq -e '.result.pane.agent == "codex"' <<<"$parent" >/dev/null || fail '상태 TUI를 연결할 Codex 패널이 아닙니다.'
-  "$runner" bar ensure --tab "$tab" --parent-pane "$caller"
+  agent=$(jq -r '.result.pane.agent // empty' <<<"$parent")
+  if [[ "$agent" == "codex" ]]; then
+    "$runner" bar ensure --tab "$tab" --parent-pane "$caller"
+  elif [[ "$agent" == "agy" || "$agent" == "claude" ]]; then
+    "$runner" bar ensure --tab "$tab"
+  else
+    fail '상태 TUI를 연결할 AI 패널(codex/agy/claude)이 아닙니다.'
+  fi
 else
   herdr plugin pane close "$bar"
 fi
