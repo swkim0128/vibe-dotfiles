@@ -1133,13 +1133,13 @@ fn company_table_row(cells: [&str; 5], width: usize, template: &Value, classific
 }
 
 fn company_queue_row(record: &Value, width: usize, template: &Value, parent_outside_page: bool) -> String {
-    // D8: 서버 평면 목록을 그대로 쓴다. 하위 행은 깊이와 무관하게 `↳` 한 단계로만 표시하고,
-    // 기존 서버의 display_depth가 오면 그 값(0/양수)을 따른다.
-    let child = match record["display_depth"].as_u64() {
-        Some(depth) => depth > 0,
-        None => record["parent_queue_id"].as_i64().is_some(),
+    // D8(2026-12-09 개정): 서버 트리 배열을 그대로 쓴다. 하위 행은 display_depth만큼 들여 쓰고(단계당 2칸,
+    // 최대 4단계) `↳`를 붙인다. display_depth가 없는 기존 서버는 parent_queue_id가 있으면 1단계로 본다.
+    let depth = match record["display_depth"].as_u64() {
+        Some(depth) => depth as usize,
+        None => usize::from(record["parent_queue_id"].as_i64().is_some()),
     };
-    let branch = if child { "↳ " } else { "" };
+    let branch = if depth > 0 { format!("{}↳ ", "  ".repeat(depth.min(4) - 1)) } else { String::new() };
     let mark = if record["manual_priority"] == "first" {
         format!("{} ", template["progress"]["manual_priority_mark"].as_str().unwrap_or("↑"))
     } else { String::new() };
@@ -1391,8 +1391,8 @@ mod queue_display_tests {
         let page = company_queue_page(&task, 169, 20, Some(4), &style["queue"]);
         assert_eq!(page.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![2, 3, 1, 4, 10, 11]);
         assert!(page[0].1.contains("│ #2 ") && page[1].1.contains("│ #3 "));
-        // D8: 깊이와 무관하게 `↳` 한 단계만 쓴다.
-        assert!(page[2].1.contains("│ ↳ #1 ") && page[3].1.contains("│ ↳ #4 "));
+        // D8 개정: 깊이만큼 들여 쓴다(단계당 2칸).
+        assert!(page[2].1.contains("│ ↳ #1 ") && page[3].1.contains("│   ↳ #4 "));
         assert!(page.iter().all(|(_, row)| !row.contains("[상위")));
         for id in [2, 3, 1, 4, 10, 11, 12, 13] {
             let mut selected = Some(id);
@@ -1421,7 +1421,8 @@ mod queue_display_tests {
         assert_eq!(hidden["parent_queue_id"], 1);
         hidden["display_depth"] = json!(99);
         hidden["text"] = json!("아주 긴 한글 제목🙂".repeat(30));
-        assert!(company_queue_row(&hidden, 169, &style["queue"], false).contains("│ ↳ #4 [조상 #1]"));
+        // 들여쓰기는 최대 4단계(6칸 + ↳)로 자른다.
+        assert!(company_queue_row(&hidden, 169, &style["queue"], false).contains("│       ↳ #4 [조상 #1]"));
         for width in [0, 1, 24, 40, 80, 169] {
             let row = company_queue_row(&hidden, width, &style["queue"], false);
             assert!(row.width() <= width && !row.contains('\n'));
@@ -1663,7 +1664,7 @@ mod queue_display_tests {
             assert_eq!(row.split('│').nth(3).unwrap().trim(), expected);
             assert_eq!(row.split('│').nth(3).unwrap().width(), 8);
         }
-        assert!(page[2].1.contains("│ ↳ #1 ") && page[3].1.contains("│ ↳ #4 "));
+        assert!(page[2].1.contains("│ ↳ #1 ") && page[3].1.contains("│   ↳ #4 "));
         let general = &page[0].1;
         assert_eq!(general.split('│').nth(2).unwrap().trim(), "—");
         assert_eq!(general.split('│').nth(4).unwrap().trim(), "—");
