@@ -430,7 +430,7 @@ def bound_parent(scope):
         harness, native, pid, stamp = identity(parent)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         raise ScopeError("official parent identity unavailable") from error
-    if (harness not in ("codex", "agy") or pid not in scope["parent_cli_pids"]
+    if (harness not in ("codex", "claude", "agy") or pid not in scope["parent_cli_pids"]
             or stamp != scope["parent_stamp"]):
         raise ScopeError("parent AI process changed")
     binding = [native, pid, stamp]

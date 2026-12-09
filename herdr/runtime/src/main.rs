@@ -740,14 +740,14 @@ fn subagent_scope(parent_id: &str, pane_id: &str, api_url: &str) -> Result<Value
     let generation = fs::metadata(&socket)?.ino();
     let parent = rpc_timeout("pane.get", json!({"pane_id":parent_id}), Duration::from_millis(500))?["pane"].clone();
     let pane = rpc_timeout("pane.get", json!({"pane_id":pane_id}), Duration::from_millis(500))?["pane"].clone();
-    if parent_id == pane_id || !matches!(parent["agent"].as_str(), Some("codex" | "agy")) || parent["tab_id"] != pane["tab_id"]
+    if parent_id == pane_id || !matches!(parent["agent"].as_str(), Some("codex" | "claude" | "agy")) || parent["tab_id"] != pane["tab_id"]
         || parent["workspace_id"] != pane["workspace_id"] || parent["terminal_id"].as_str().is_none()
         || pane["terminal_id"].as_str().is_none() || fs::metadata(&socket)?.ino() != generation {
         return Err("parent pane scope is not connected to this TUI".into());
     }
     let info = rpc_timeout("pane.process_info", json!({"pane_id":parent_id}), Duration::from_millis(500))?;
     let pids = info["process_info"]["foreground_processes"].as_array().ok_or("missing parent processes")?
-        .iter().filter(|p| Path::new(p["name"].as_str().unwrap_or("")).file_name().is_some_and(|v| matches!(v.to_str(), Some("codex" | "agy"))))
+        .iter().filter(|p| Path::new(p["name"].as_str().unwrap_or("")).file_name().is_some_and(|v| matches!(v.to_str(), Some("codex" | "claude" | "agy"))))
         .filter_map(|p| p["pid"].as_u64()).collect::<Vec<_>>();
     if pids.len() != 1 { return Err("parent Codex process is not unique".into()); }
     let parent_stamp = run("ps", &["-p", &pids[0].to_string(), "-o", "lstart=", "-o", "comm="], Duration::from_millis(300))?;
