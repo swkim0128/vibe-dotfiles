@@ -903,5 +903,28 @@ print(json.dumps({"result":result}))
         self.assertEqual((HERDR / "plugins/top-alert/../../../bin/herdr-bar-control.sh").resolve(), HERDR.parent / "bin/herdr-bar-control.sh")
 
 
+class TaskResultTests(unittest.TestCase):
+    def test_TASK_RESULT_01_latest_result_is_shown_in_detail_and_failures_keep_queue_view(self):
+        # Given: a projected queue with two tasks and a results service answering only for #21.
+        result = {"records": [{"id": 21, "user_report": {"next_action": "배포"}}, {"id": 5}]}
+        answer = {"ok": True, "result": {"items": {"21": [{"outcome": "success", "summary": "배포 완료", "revision": 2}], "5": []}}}
+        sent = []
+
+        # When: results are attached, then a service failure and an older service are simulated.
+        hud.attach_task_results(result, 1.0, post=lambda packet: sent.append(packet) or answer)
+        broken = {"records": [{"id": 21}]}
+        hud.attach_task_results(broken, 1.0, post=lambda packet: (_ for _ in ()).throw(OSError("down")))
+        older = {"records": [{"id": 21}]}
+        hud.attach_task_results(older, 1.0, post=lambda packet: {"ok": False, "error": "unknown results operation"})
+
+        # Then: only the read-only lookup is sent, #21 shows its latest result, and failures change nothing else.
+        self.assertEqual(sent, [{"operation": "by-queue", "queue_ids": [21, 5]}])
+        self.assertEqual(result["records"][0]["user_report"], {"next_action": "배포", "latest_result": "성공 · 배포 완료 (판본 2)"})
+        self.assertNotIn("user_report", result["records"][1])
+        self.assertEqual(result["results_lookup"], "observed")
+        self.assertEqual((broken["results_lookup"], broken["records"]), ("unavailable", [{"id": 21}]))
+        self.assertEqual((older["results_lookup"], older["records"]), ("unavailable", [{"id": 21}]))
+
+
 if __name__ == "__main__":
     unittest.main()

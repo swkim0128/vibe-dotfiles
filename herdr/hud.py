@@ -747,6 +747,45 @@ def current_task(scope):
     envelope = {"ok": True, "result": listed} if "api_version" in listed else listed
     result = queue_projection(envelope)
     result["queue_api"].update(source_cli=cli, operation="queue-list")
+    attach_task_results(result, min(2.0, max(0.0, deadline - time.monotonic())))
+    return result
+
+
+RESULT_OUTCOME_LABELS = {"success": "성공", "failed": "실패", "partial": "부분", "not_run": "미실행", "unknown": "미상"}
+
+
+def attach_task_results(result, timeout, post=None):
+    """Show each task's latest work result (작업 결과) in the detail section; read-only and best effort.
+
+    A missing or older results service leaves the queue view unchanged and only marks the lookup state.
+    """
+    records = result.get("records") or []
+    ids = [row["id"] for row in records if isinstance(row.get("id"), int)]
+    if not ids or timeout <= 0:
+        result["results_lookup"] = "skipped"
+        return result
+
+    def default_post(packet):
+        url = os.environ.get("VIBE_REQUEST_RESULTS_API_URL", "http://127.0.0.1:8125/v1/results")
+        request = urllib.request.Request(url, json.dumps(packet).encode(), {"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+
+    try:
+        body = (post or default_post)({"operation": "by-queue", "queue_ids": ids})
+        items = body["result"]["items"] if isinstance(body, dict) and body.get("ok") is True else None
+        if not isinstance(items, dict):
+            raise ValueError("results lookup unavailable")
+    except (OSError, ValueError, KeyError, TypeError):
+        result["results_lookup"] = "unavailable"
+        return result
+    for row in records:
+        latest = items.get(str(row.get("id"))) or []
+        if latest and isinstance(latest[0], dict):
+            item = latest[0]
+            label = RESULT_OUTCOME_LABELS.get(item.get("outcome"), "미상")
+            row.setdefault("user_report", {})["latest_result"] = f"{label} · {item.get('summary', '')} (판본 {item.get('revision')})"
+    result["results_lookup"] = "observed"
     return result
 
 

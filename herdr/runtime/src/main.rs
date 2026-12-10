@@ -1763,7 +1763,8 @@ mod queue_display_tests {
         assert!(!detail.contains("스레드:") && !detail.contains("부모 미연결") && !detail.contains("서브 실행 관측"));
         assert!(!detail.contains("현재 설명:") && !detail.contains("사용자 보고 진행"));
         task["records"][1]["user_report"] = json!({"current_description":"구현 진행 설명",
-            "next_action":"관련 검증", "user_reported_current_progress":"사용자 원문 진행"});
+            "next_action":"관련 검증", "user_reported_current_progress":"사용자 원문 진행",
+            "latest_result":"성공 · 배포 완료 (판본 2)"});
         task["records"][1]["execution_status"] = json!("queued");
         task["records"][1]["business_status_label"] = json!("진행 중");
         task["records"][1]["parent_link"] = json!({"kind":"user_confirmed_pending", "remote_parent_asserted":false});
@@ -1771,7 +1772,8 @@ mod queue_display_tests {
         task_overlay(&mut detail, 160, 30, &task, &mut 0, Some(4), &test_view())?;
         let detail = detail.into_iter().map(String::from_utf8).collect::<std::result::Result<Vec<_>, _>>()?.join("\n");
         for expected in ["현재 설명: 구현 진행 설명", "다음 행동: 관련 검증",
-            "사용자 보고 진행(API 집계와 별개): 사용자 원문 진행", "업무 상태: 진행 중", "실행 상태: queued", "상위 #20 상위 제목"] {
+            "사용자 보고 진행(API 집계와 별개): 사용자 원문 진행", "업무 상태: 진행 중", "실행 상태: queued", "상위 #20 상위 제목",
+            "작업 결과: 성공 · 배포 완료 (판본 2)"] {
             assert!(detail.contains(expected), "missing {expected}");
         }
         assert!(!detail.contains("원격 부모") && !detail.contains("실행 승인"));
@@ -1946,7 +1948,8 @@ fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, o
             } else { current_stage.push(if unified { "업무 현재 단계: —" } else { "업무 현재 단계: API 미제공" }.into()); }
             let mut user_report = Vec::new();
             for (key, label) in [("current_description", "현재 설명"), ("next_action", "다음 행동"),
-                ("user_reported_current_progress", "사용자 보고 진행(API 집계와 별개)")] {
+                ("user_reported_current_progress", "사용자 보고 진행(API 집계와 별개)"),
+                ("latest_result", "작업 결과")] {
                 if let Some(value) = record["user_report"][key].as_str().filter(|v| !v.is_empty()) {
                     user_report.push(format!("{label}: {value}"));
                 }
