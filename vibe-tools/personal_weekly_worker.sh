@@ -10,12 +10,12 @@
 #   PARA 볼트를 작업 루트(-C)로 두고 비대화형 codex 에 이번 ISO 주(월~일, 셸에서 확정 주입)를 넘겨
 #   ① 노션 주간 일지·Tasks·가계부·볼트 NEXT-SESSION.md 를 수집하고
 #   ② 개인 주간 정리 초안을 산출물 파일로 저장하며(-o 최종 응답 → 파일)
-#   ③ notion-weekly-retrospective 스킬 규칙(KPT)으로 이번 주 페이지 하단에 회고를 쓴다
+#   ③ personal-weekly-retrospective 스킬 규칙(KPT)으로 이번 주 페이지 하단에 회고를 쓴다
 #      (이미 회고가 있으면 덮어쓰지 않고 skip).
 #   다음 주 계획은 사람이 `/personal 주간루틴` 으로 이어서 진행한다.
 #
 # 🔴 정리·회고 규칙은 본 스크립트에 없다 — 정본은 스킬·도메인 문서다:
-#   ~/.agents/skills/notion-weekly-retrospective/SKILL.md (KPT 회고 — Claude·Codex 공용 배포본)
+#   ~/.agents/skills/personal-weekly-retrospective/SKILL.md (KPT 회고 — Claude·Codex 공용 배포본)
 #   $PARA_VAULT/02.Areas/01.개인관리/04.일정.md · 01.다이어리.md · 05.프로젝트.md
 #   $PARA_VAULT/.agents/rules/two-devices.md 「기록 정본」
 #   워커는 그 규칙을 읽게 하는 실행기일 뿐이므로, 규칙 본문을 여기에 옮겨 적지 말 것.
@@ -73,7 +73,7 @@ WEEK_START="$(date -v-"$((DOW_NUM - 1))"d +%F)"
 WEEK_END="$(date -v+"$((7 - DOW_NUM))"d +%F)"
 PERSONAL_DIR="${PARA_DIR}/02.Areas/01.개인관리"
 TWO_DEVICES_RULE="${PARA_DIR}/.agents/rules/two-devices.md"
-RETRO_SKILL="${HOME}/.agents/skills/notion-weekly-retrospective/SKILL.md"
+RETRO_SKILL="${HOME}/.agents/skills/personal-weekly-retrospective/SKILL.md"
 CODEX_MODEL="${CODEX_MODEL:-gpt-6.1-sol}"
 CODEX_EFFORT="${CODEX_EFFORT:-medium}"
 # 노션 읽기 도구만 이번 실행에 한해 자동 승인 (쓰기 notion-update-page 는 config.toml 정본)
