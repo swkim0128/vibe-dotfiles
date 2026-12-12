@@ -740,16 +740,29 @@ fn subagent_scope(parent_id: &str, pane_id: &str, api_url: &str) -> Result<Value
     let generation = fs::metadata(&socket)?.ino();
     let parent = rpc_timeout("pane.get", json!({"pane_id":parent_id}), Duration::from_millis(500))?["pane"].clone();
     let pane = rpc_timeout("pane.get", json!({"pane_id":pane_id}), Duration::from_millis(500))?["pane"].clone();
-    if parent_id == pane_id || !matches!(parent["agent"].as_str(), Some("codex" | "claude" | "agy")) || parent["tab_id"] != pane["tab_id"]
+    if parent_id == pane_id || parent["pane_id"] != parent_id || pane["pane_id"] != pane_id
+        || !matches!(parent["agent"].as_str(), Some("codex" | "claude" | "agy"))
+        || parent["tab_id"].is_null() || parent["workspace_id"].is_null() || parent["tab_id"] != pane["tab_id"]
         || parent["workspace_id"] != pane["workspace_id"] || parent["terminal_id"].as_str().is_none()
         || pane["terminal_id"].as_str().is_none() || fs::metadata(&socket)?.ino() != generation {
         return Err("parent pane scope is not connected to this TUI".into());
     }
+    let agent = string(&parent, "agent");
+    let session = &parent["agent_session"];
+    if !session.is_null() && (session["agent"] != agent || session["kind"] != "id"
+        || !(session["source"] == format!("herdr:{agent}") || agent == "agy" && session["source"] == "herdr:antigravity_cli")
+        || !Regex::new(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")?.is_match(&string(session, "value"))) {
+        return Err("missing official parent identity".into());
+    }
     let info = rpc_timeout("pane.process_info", json!({"pane_id":parent_id}), Duration::from_millis(500))?;
-    let pids = info["process_info"]["foreground_processes"].as_array().ok_or("missing parent processes")?
+    let processes = info["process_info"]["foreground_processes"].as_array().ok_or("missing parent processes")?;
+    let pids = processes
         .iter().filter(|p| Path::new(p["name"].as_str().unwrap_or("")).file_name().is_some_and(|v| matches!(v.to_str(), Some("codex" | "claude" | "agy"))))
         .filter_map(|p| p["pid"].as_u64()).collect::<Vec<_>>();
-    if pids.len() != 1 { return Err("parent Codex process is not unique".into()); }
+    if pids.len() != 1 || !processes.iter()
+        .any(|p| p["pid"] == pids[0] && Path::new(&string(p,"name")).file_name() == Some(agent.as_ref())) {
+        return Err("parent AI process is not unique or changed".into());
+    }
     let parent_stamp = run("ps", &["-p", &pids[0].to_string(), "-o", "lstart=", "-o", "comm="], Duration::from_millis(300))?;
     if parent_stamp.is_empty() { return Err("parent Codex process ended".into()); }
     let view_info = rpc_timeout("pane.process_info", json!({"pane_id":pane_id}), Duration::from_millis(500))?;
@@ -764,9 +777,47 @@ fn subagent_scope(parent_id: &str, pane_id: &str, api_url: &str) -> Result<Value
             && argv.get(1).and_then(Value::as_str) == Some("view")
     }).filter_map(|process| process["pid"].as_u64()).collect::<Vec<_>>();
     if view_pids.len() != 1 { return Err("TUI process is not ready or unique; no scope was installed".into()); }
+    if fs::metadata(&socket)?.ino() != generation { return Err("socket changed".into()); }
     Ok(json!({"parent_pane":parent_id,"view_pane":pane_id,"view_terminal":pane["terminal_id"],
         "parent_terminal":parent["terminal_id"],"parent_session":parent["agent_session"],
         "parent_cli_pids":pids,"parent_stamp":parent_stamp,"socket_generation":generation,"api_url":api_url,"view_pid":view_pids[0]}))
+}
+
+fn saved_scope(path: &Path) -> Result<Value> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.uid() != fs::metadata(home())?.uid()
+        || metadata.permissions().mode() & 0o777 != 0o600 || metadata.len() > 16384 {
+        return Err("unsafe TUI scope".into());
+    }
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+}
+
+fn same_location(saved: &Value, live: &Value) -> bool {
+    ["parent_pane","parent_terminal","view_pane","view_terminal","view_pid","socket_generation","api_url"]
+        .iter().all(|&key| !saved[key].is_null() && saved[key] == live[key])
+}
+
+fn live_scope(pane: &str, options: Option<&(String,String)>, path: Option<&Path>) -> Result<Value> {
+    let live = if let Some((parent,url)) = options {
+        subagent_scope(parent, pane, url)?
+    } else {
+        let path = path.ok_or("missing scope path")?;
+        let saved = saved_scope(path)?;
+        if saved["view_pane"] != pane || saved["view_pid"] != std::process::id() {
+            return Err("different TUI".into());
+        }
+        let current = subagent_scope(saved["parent_pane"].as_str().ok_or("missing parent")?, pane,
+            saved["api_url"].as_str().ok_or("missing URL")?)?;
+        if !same_location(&saved, &current) { return Err("scope location changed".into()); }
+        if saved != current {
+            bar::renew_scope(path, &saved, &current)?;
+        }
+        let mut current = current;
+        current["scope_inode"] = json!(fs::symlink_metadata(path)?.ino());
+        current
+    };
+    if live["view_pid"] != std::process::id() { return Err("different TUI".into()); }
+    Ok(live)
 }
 
 fn subagent_line(scope: &mut Value, style: &Value) -> String {
@@ -877,6 +928,15 @@ struct QueueRefresh {
 }
 
 impl QueueRefresh {
+    fn rebind(&mut self, scope: &mut Option<Value>, live: Option<Value>, task: &mut Value) -> bool {
+        if *scope == live { return false; }
+        // Dropping the receiver also rejects late read-only replies with no binding.
+        *self = Self::new();
+        *scope = live;
+        *task = json!({"state":"unconnected","reason":"공식 부모 연결 미확인"});
+        true
+    }
+
     fn new() -> Self {
         Self { pending: None, next: Instant::now(), default_definition: Value::Null }
     }
@@ -1232,6 +1292,40 @@ fn company_queue_page(task: &Value, width: usize, height: usize, selected: Optio
 #[cfg(test)]
 mod queue_display_tests {
     use super::*;
+
+    #[test]
+    fn parent_change_discards_pending_public_snapshot_and_recovers() -> Result<()> {
+        let mut refresh = QueueRefresh::new();
+        let mut scope = Some(json!({"parent_session":null}));
+        let mut task = json!({"state":"observed","records":[{"id":1}]});
+        for next in [Some(json!({"parent_session":"A"})), Some(json!({"parent_session":"B"})),
+                     None, Some(json!({"parent_session":"B"}))] {
+            let (late, receive) = mpsc::channel();
+            refresh.pending = Some(receive);
+            refresh.default_definition = json!({"old":true});
+            assert!(refresh.rebind(&mut scope, next, &mut task));
+            assert!(late.send(json!({"state":"observed","read_only":true,"binding":null})).is_err());
+            assert!(refresh.default_definition.is_null() && task["records"].is_null());
+            if scope.is_none() { continue; }
+            let (send, receive) = mpsc::channel();
+            send.send(json!({"state":"observed","view":"unified","read_only":true,
+                "records":[],"total":0,"queued_count":0}))?;
+            refresh.pending = Some(receive);
+            refresh.next = Instant::now() + Duration::from_secs(60);
+            assert!(refresh.poll(scope.as_mut(), &test_view(), &mut task));
+            assert_eq!(task["total"], 0);
+        }
+        for (snapshot, label) in [(task, "0건"), (json!({"state":"failed"}), "조회 실패"),
+                (json!({"state":"unconnected"}), "부모 미연결"),
+                (json!({"state":"failed","error_type":"PermissionError"}), "권한 거부")] {
+            let mut rows = vec![Vec::new(); 2];
+            task_list(&mut rows, 180, 2, &snapshot, None, &test_view())?;
+            let heading = String::from_utf8(rows.remove(0))?;
+            assert!(heading.contains(label) && !heading.contains("null"));
+            assert_eq!(heading.contains("건"), snapshot["state"] == "observed");
+        }
+        Ok(())
+    }
 
     #[test]
     fn runtime_template_files_reload_and_reject_invalid_config_without_mutating_data() -> Result<()> {
@@ -1820,9 +1914,16 @@ fn task_list(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, sele
         else if company { style["queue"]["heading"].as_str().unwrap_or("작업 큐") }
         else if task["company_api"].is_object() { "작업 큐 · 회사계약 미연결" }
         else { "작업 큐" };
-    let title = if company {
+    let title = if task["state"] != "observed" {
+        let reason = match task["state"].as_str() {
+            Some("unconnected" | "parent_unbound") => "부모 미연결",
+            _ if task["error_type"] == "PermissionError" => "권한 거부",
+            _ => "조회 실패",
+        };
+        format!("작업 큐 · 조회 미확인 · {reason}")
+    } else if company {
         format!("{heading}{} · {}건(대기 {}) · 확인 대기 {} · 조회 {} · ↑↓/jk/ㅓㅏ 선택 / Enter 상세",
-            if task["stale"] == true { " · 갱신 실패" } else { "" },
+            if task["stale"] == true { " · 갱신 실패" } else if task["parent_unbound"] == true { " · 조회 전용(부모 미연결)" } else { "" },
             task["total"], task["queued_count"], task["review_count"].as_u64().unwrap_or(0),
             task["observed_at"].as_str().and_then(|at| at.get(11..19)).unwrap_or("미확인"))
     } else { format!("{heading}{} · 확인 대기 {} · {}건(대기 {}) · 조회 {} · {} · 연결 {} · ↑↓/jk/ㅓㅏ 선택 / Enter 상세{}",
@@ -2280,8 +2381,10 @@ fn view(args: &[String]) -> Result<()> {
     let options = view_options(args)?;
     let own_pane = view_pane();
     let scope_file = own_pane.as_deref().and_then(|pane| scope_path(pane).ok());
-    let mut scope = options.as_ref().and_then(|(parent, url)|
-        own_pane.as_deref().and_then(|pane| subagent_scope(parent, pane, url).ok()));
+    let read_scope = || own_pane.as_deref().and_then(|pane|
+        live_scope(pane, options.as_ref(), scope_file.as_deref()).ok());
+    let mut scope = read_scope();
+    let mut next_check = Instant::now() + QUEUE_REFRESH_INTERVAL;
     let mut opted_in = options.is_some();
     let mut notification_offset = 0;
     let mut task_open = false;
@@ -2315,21 +2418,7 @@ fn view(args: &[String]) -> Result<()> {
         .unwrap_or(home().join(".cache/vibe"));
     let mut ace_inbox = ace_inbox::AceInbox::default();
     loop {
-        if scope.is_none() && options.is_none() {
-            if let Some(path) = &scope_file {
-                if let Ok(metadata) = fs::symlink_metadata(path) {
-                    opted_in = true;
-                    if metadata.is_file() && metadata.uid() == fs::metadata(home())?.uid()
-                        && metadata.permissions().mode() & 0o777 == 0o600 && metadata.len() <= 16384 {
-                        scope = fs::read_to_string(path).ok().and_then(|raw| serde_json::from_str(&raw).ok());
-                        if scope.as_ref().is_some_and(|v| v["view_pane"].as_str() != own_pane.as_deref()) {
-                            scope = None;
-                        }
-                    }
-                }
-            }
-        }
-        queue.poll(scope.as_mut(), &style, &mut task);
+        opted_in |= scope_file.as_ref().is_some_and(|path| path.exists());
         let parent_pane = scope.as_ref().and_then(|scope| scope["parent_pane"].as_str().map(str::to_owned));
         names.poll(&style["names"], own_pane.as_deref(), parent_pane.as_deref());
         hide_confirmed(&mut task, &confirmed);
@@ -2382,6 +2471,20 @@ fn view(args: &[String]) -> Result<()> {
                 }
                 _ => false,
             };
+            if updated || subagent_updated || Instant::now() >= next_check {
+                let live = read_scope();
+                next_check = Instant::now() + QUEUE_REFRESH_INTERVAL;
+                if queue.rebind(&mut scope, live, &mut task) {
+                    subagent_pending = None;
+                    subagents = "서브 TUI 연결 미확인".into();
+                    confirmed.clear();
+                    selected_task = None;
+                    task_open = false;
+                    task_offset = 0;
+                    follow_queue_top = true;
+                    break;
+                }
+            }
             if updated || names_updated || action_updated || subagent_updated {
                 if let Some((id, version)) = actions.take_confirmed_completion() {
                     confirmed.push((id, version));
@@ -2401,7 +2504,7 @@ fn view(args: &[String]) -> Result<()> {
                     (&names::summary(&names.report), names_open.then_some((&names.report, &mut names_offset, names.refreshing()))))?;
                 rendered_size = terminal::size()?;
             }
-            let wait = deadline.saturating_duration_since(Instant::now());
+            let wait = deadline.min(next_check).saturating_duration_since(Instant::now());
             if event::poll(if scope.is_some() || actions.busy() { wait.min(Duration::from_millis(75)) } else { wait })? {
                 let was_open = task_open;
                 match event::read()? {

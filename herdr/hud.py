@@ -1,5 +1,6 @@
 """Display-only bridge from Herdr's native identity to the existing dashboard HUD."""
 
+import fcntl
 import importlib.util
 import hashlib
 import json
@@ -421,10 +422,16 @@ def bound_parent(scope):
             or parent["tab_id"] != view["tab_id"]
             or parent["workspace_id"] != view["workspace_id"]):
         raise ScopeError("TUI scope changed")
-    if not parent.get("agent_session"):
-        return {"state": "parent_unbound"}
-    if parent["agent_session"] != scope["parent_session"]:
+    if parent.get("agent_session") != scope["parent_session"]:
         raise ScopeError("parent conversation changed")
+    if not parent.get("agent_session"):
+        info = rpc("pane.process_info", pane_id=scope["parent_pane"])["process_info"]
+        pids = [p["pid"] for p in info["foreground_processes"]
+                if Path(p.get("name", "")).name == parent.get("agent")]
+        if (parent.get("agent") not in ("codex", "claude", "agy") or len(pids) != 1
+                or pids != scope["parent_cli_pids"] or process_stamp(pids[0]) != scope["parent_stamp"]):
+            raise ScopeError("unbound parent process changed")
+        return {"state": "parent_unbound"}
     scope["_phase"] = "parent_identity"
     try:
         harness, native, pid, stamp = identity(parent)
@@ -738,16 +745,22 @@ def current_task(scope):
                 "error_type": type(error).__name__}
     if not isinstance(listed, dict):
         raise ValueError("queue envelope unavailable; legacy fallback disabled")
-    if read_only:
-        if bound_parent(scope) != context:
-            raise ScopeError("TUI parent changed during public queue read")
-    else:
-        recheck_parent(scope, context)
+    def check_scope():
+        if read_only:
+            if bound_parent(scope) != context:
+                raise ScopeError("TUI parent changed during public queue read")
+        else:
+            recheck_parent(scope, context)
+
+    check_scope()
     # The public CLI prints the HTTP envelope's result after a successful call.
     envelope = {"ok": True, "result": listed} if "api_version" in listed else listed
     result = queue_projection(envelope)
     result["queue_api"].update(source_cli=cli, operation="queue-list")
     attach_task_results(result, min(2.0, max(0.0, deadline - time.monotonic())))
+    check_scope()
+    if read_only:
+        result["parent_unbound"] = True
     return result
 
 
@@ -905,6 +918,37 @@ def task_record(item, execution, default_definition=None):
             "updated_at": item.get("updated_at"), "updated_age": updated_age}
 
 
+def finish_observation(scope, result, error_type=None, error_module=None):
+    """Serialize receipt publication with replacement of the saved TUI scope."""
+    guard = None
+    try:
+        if "scope_inode" in scope:
+            path = Path(os.environ["HERDR_SOCKET_PATH"]).with_suffix(
+                f".vibe-subagents-{scope['socket_generation']}-{scope['view_pane']}.json")
+            guard = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW))
+            fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            metadata = os.fstat(guard.fileno())
+            if (metadata.st_uid != os.getuid() or metadata.st_mode & 0o777 != 0o600
+                    or metadata.st_size > 16384 or metadata.st_ino != scope["scope_inode"]
+                    or not os.path.samestat(metadata, path.lstat())):
+                raise ScopeError("saved scope changed")
+            saved = json.load(guard)
+            if not isinstance(saved, dict) or any(saved.get(key) != scope.get(key) for key in (
+                    "view_pid", "view_pane", "view_terminal", "socket_generation", "parent_pane",
+                    "parent_terminal", "parent_session", "parent_cli_pids", "parent_stamp", "api_url")):
+                raise ScopeError("saved scope changed")
+        phase = scope.get("_phase")
+        bound_parent(scope)
+        scope["_phase"] = phase
+        observation_receipt(scope, result, error_type, error_module)
+        return result
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return {"state": "unconnected", "error_type": "ScopeError", "phase": "herdr_recheck"}
+    finally:
+        if guard is not None:
+            guard.close()
+
+
 def observation_receipt(scope, result, error_type=None, error_module=None):
     """Keep only stage/type metadata for this exact TUI; no prompts or API payload."""
     try:
@@ -947,7 +991,7 @@ if __name__ == "__main__":
             result.setdefault("read_only", True)
         result["phase"] = scope.get("_phase")
         result["error_type"] = error_type or result.get("error_type")
-        observation_receipt(scope, result, result["error_type"], error_module)
+        result = finish_observation(scope, result, result["error_type"], error_module)
         print(json.dumps(result))
     else:
         refresh()

@@ -624,6 +624,7 @@ class CompanyQueueProjectionTests(unittest.TestCase):
         for payload in (self.envelope, self.envelope["result"]):
             with self.subTest(cli_result_unwrapped="api_version" in payload), \
                     patch.object(hud, "bound_parent", return_value=context), \
+                    patch.object(hud, "attach_task_results"), \
                     patch.object(hud.os, "access", return_value=True), \
                     patch.object(hud.subprocess, "run", return_value=SimpleNamespace(
                         stdout=json.dumps(payload))) as read_cli:
@@ -637,6 +638,76 @@ class CompanyQueueProjectionTests(unittest.TestCase):
 
 
 class UnifiedQueueProjectionTests(unittest.TestCase):
+    def test_P0_A_old_scope_cannot_publish_after_parent_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            socket = Path(directory) / "mock.sock"
+            socket.touch()
+            generation = socket.stat().st_ino
+            path = socket.with_suffix(f".vibe-subagents-{generation}-view.json")
+            receipt = path.with_suffix(".observation.json")
+            view = dict(pane_id="view", terminal_id="v", tab_id="tab", workspace_id="ws")
+            parent = dict(view, pane_id="parent", terminal_id="p", cwd=directory,
+                          agent="claude", agent_session=None)
+            scope = dict(view_pid=os.getppid(), view_pane="view", parent_pane="parent",
+                         view_terminal="v", parent_terminal="p", socket_generation=generation,
+                         parent_cli_pids=[42], parent_stamp="claude", parent_session=None, api_url="")
+
+            def rpc(method, pane_id):
+                if method == "pane.get":
+                    return {"pane": dict(view if pane_id == "view" else parent)}
+                self.assertEqual(method, "pane.process_info")
+                pid = os.getppid() if pane_id == "view" else 42
+                return {"process_info": {"shell_pid": 42, "foreground_processes": [
+                    {"pid": pid, "name": parent["agent"], "cwd": directory}]}}
+
+            def save():
+                temp = path.with_suffix(".tmp")
+                temp.write_text(json.dumps(scope))
+                temp.chmod(0o600)
+                temp.replace(path)
+                return dict(scope, scope_inode=path.stat().st_ino)
+
+            identity = hud.identity
+            payload = {"api_version": "queue/v1", "scope": "queue", "api_ready": True,
+                       "include_history": False, "ordering": {"mode": "hierarchy_preorder"}, "items": []}
+            with patch.dict(os.environ, HERDR_SOCKET_PATH=str(socket)), patch.object(hud, "rpc", rpc), \
+                    patch.object(hud, "identity", lambda pane: identity(pane, rpc)), \
+                    patch.object(hud, "process_stamp", lambda pid: parent["agent"]), \
+                    patch.object(hud.os, "access", return_value=True), \
+                    patch.object(hud.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(payload))) as cli:
+                old = save()
+                self.assertTrue(hud.current_task(old)["parent_unbound"])
+                self.assertEqual(cli.call_args.args[0][1:], ["queue-list", "--all", "--json"])
+                parent.update(agent="codex")
+                self.assertEqual(hud.finish_observation(old, {"state": "observed"})["state"], "unconnected")
+                self.assertFalse(receipt.exists())
+                for letter in ("a", "b"):
+                    native = f"{letter * 8}-1234-1234-1234-123456789abc"
+                    parent.update(agent="codex", agent_session=dict(agent="codex", kind="id",
+                                  source="herdr:codex", value=native))
+                    with self.assertRaises(hud.ScopeError):
+                        hud.current_task(old)
+                    self.assertEqual(hud.finish_observation(old, {"state": "observed"})["state"], "unconnected")
+                    scope.update(parent_session=parent["agent_session"], parent_stamp="codex")
+                    current = save()
+                    result = hud.current_task(current)
+                    self.assertEqual((result["state"], result["total"], result["read_only"]), ("observed", 0, True))
+                    self.assertEqual(cli.call_args.args[0][1:], ["queue-list", "--all", "--tool", "codex",
+                                                              "--conversation-id", native, "--json"])
+                    self.assertEqual(hud.finish_observation(current, result)["state"], "observed")
+                    before = receipt.read_bytes()
+                    self.assertEqual(hud.finish_observation(old, {"state": "failed"})["state"], "unconnected")
+                    self.assertEqual(receipt.read_bytes(), before)
+                    self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+                    old = current
+                with patch.object(hud, "attach_task_results", side_effect=lambda *_: parent.update(agent_session=None)):
+                    with self.assertRaises(hud.ScopeError):
+                        hud.current_task(current)
+                parent["agent_session"] = scope["parent_session"]
+                path.chmod(0o644)
+                self.assertEqual(hud.finish_observation(current, result)["state"], "unconnected")
+                self.assertEqual(receipt.read_bytes(), before)
+
     def setUp(self):
         self.items = [
             {"id": 2, "title": "업무 메타 없는 업무", "classification": "work", "metadata_present": False,

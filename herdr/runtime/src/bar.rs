@@ -236,6 +236,27 @@ fn relaunch(tab: &str, old: &str, work: &[(Value, Value)], tree: &Value,
     outcome
 }
 
+pub(super) fn renew_scope(path: &Path, saved: &Value, live: &Value) -> Result<()> {
+    let guard = std::fs::File::open(path)?;
+    guard.try_lock_exclusive()?;
+    if !super::same_location(saved, live) || super::saved_scope(path)? != *saved {
+        return Err("scope changed during renewal".into());
+    }
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+    let result = (|| -> Result<()> {
+        write!(file, "{live}")?;
+        if subagent_scope(&string(live,"parent_pane"), &string(live,"view_pane"), &string(live,"api_url"))? != *live {
+            return Err("parent changed during renewal".into());
+        }
+        std::fs::rename(&temp, path)?;
+        let _ = std::fs::remove_file(path.with_extension("observation.json"));
+        Ok(())
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(temp); }
+    result
+}
+
 fn ensure(tab: &str, config: &Value, scope: Option<&(String, String)>, replace: bool) -> Result<Value> {
     let snapshot = call("session.snapshot", json!({}))?["snapshot"].clone();
     let original = export(tab)?;
@@ -266,7 +287,14 @@ fn ensure(tab: &str, config: &Value, scope: Option<&(String, String)>, replace: 
         return Err("작업 pane이 없습니다. 기존 화면을 유지합니다".into());
     }
     let previous_bar = bars.first().cloned();
-    if scope.is_some() && previous_bar.is_some() && !replace {
+    if let (Some((parent,url)), Some(bar), false) = (scope, previous_bar.as_deref(), replace) {
+        let path = scope_path(bar)?;
+        if let (Ok(saved), Ok(live)) = (super::saved_scope(&path), subagent_scope(parent, bar, url)) {
+            if super::same_location(&saved, &live) && !live["parent_session"].is_null() {
+                if saved != live { renew_scope(&path, &saved, &live)?; }
+                return ensure(tab, config, None, false);
+            }
+        }
         return Ok(json!({"tab_id":tab,"pane_id":previous_bar,"status":"scope_requires_relaunch",
             "message":"기존 상태 TUI를 보존했습니다. 직접 닫은 뒤 같은 scope 명령으로 새로 여세요."}));
     }
@@ -497,19 +525,7 @@ pub(super) fn entry(args: &[String]) -> Result<()> {
         .open(socket.with_extension("vibe-bar.lock"))?;
     lock.try_lock_exclusive()
         .map_err(|_| "다른 상태 배치 명령이 실행 중입니다. 잠시 후 다시 실행하세요")?;
-    let outcome = ensure(&tab,&config,scope.as_ref(),replace).and_then(|result| {
-        if parent_current && !replace && result["status"] == "scope_requires_relaunch" {
-            if let (Some((parent, url)), Some(bar)) = (scope.as_ref(), result["pane_id"].as_str()) {
-                let saved: Option<Value> = scope_path(bar).ok()
-                    .and_then(|path| std::fs::read_to_string(path).ok())
-                    .and_then(|text| serde_json::from_str(&text).ok());
-                if saved.is_some() && saved == subagent_scope(parent, bar, url).ok() {
-                    return ensure(&tab, &config, None, false);
-                }
-            }
-        }
-        Ok(result)
-    });
+    let outcome = ensure(&tab,&config,scope.as_ref(),replace);
     match outcome {
         Ok(result) => { println!("{result}"); Ok(()) },
         Err(error) => Err(format!("{error}\n기존 작업 pane은 닫지 않았습니다. 현재 위치 확인: herdr pane list\n다시 배치: ~/.config/herdr/vibe-herdr bar ensure --tab {tab}").into()),
