@@ -320,7 +320,7 @@ class QueueDisplayTests(unittest.TestCase):
             return SimpleNamespace(stdout=json.dumps(rows))
         with patch.object(hud, "bound_parent", return_value=context), patch.object(hud, "recheck_parent"), \
                 patch.object(hud, "rpc", return_value={"process_info": {"foreground_processes": [
-                    {"pid": 1, "cwd": str(HERDR)}]}}), patch.object(hud.os, "access", return_value=True), \
+                    {"pid": 1, "cwd": str(HERDR)}]}}), patch.object(hud.shutil, "which", return_value="vibe-agent-workspace"), \
                 patch.object(hud.subprocess, "run", side_effect=read) as read_cli:
             with self.assertRaisesRegex(ValueError, "legacy fallback disabled"):
                 hud.current_task({"parent_pane": "fixture"})
@@ -336,7 +336,7 @@ class QueueDisplayTests(unittest.TestCase):
             subprocess.CalledProcessError(2, "vibe", stderr='{"error":"database is locked"}'),
         ]
         with patch.object(hud, "bound_parent", return_value=context), patch.object(hud, "rpc", return_value=rpc), \
-                patch.object(hud.os, "access", return_value=True), patch.object(hud, "recheck_parent") as recheck, \
+                patch.object(hud.shutil, "which", return_value="vibe-agent-workspace"), patch.object(hud, "recheck_parent") as recheck, \
                 patch.object(hud.subprocess, "run") as read:
             for error in errors:
                 with self.subTest(error=type(error).__name__):
@@ -621,18 +621,22 @@ class CompanyQueueProjectionTests(unittest.TestCase):
         self.envelope["result"].update(api_version="queue/v1", scope="queue")
         for item in self.envelope["result"]["items"]:
             item["classification"] = None
-        for payload in (self.envelope, self.envelope["result"]):
+        for payload, expected, lookup in (
+                (self.envelope, "vibe-agent-workspace", ["vibe-agent-workspace"]),
+                (self.envelope["result"], "vibe-request-queue", [None, None, "vibe-request-queue"])):
             with self.subTest(cli_result_unwrapped="api_version" in payload), \
                     patch.object(hud, "bound_parent", return_value=context), \
                     patch.object(hud, "attach_task_results"), \
-                    patch.object(hud.os, "access", return_value=True), \
+                    patch.object(hud.shutil, "which", side_effect=lookup) as which, \
                     patch.object(hud.subprocess, "run", return_value=SimpleNamespace(
                         stdout=json.dumps(payload))) as read_cli:
                 result = hud.current_task({})
             self.assertEqual(result["view"], "unified")
             self.assertEqual(read_cli.call_count, 1)
             self.assertEqual(read_cli.call_args.args[0][1:], ["queue-list", "--all", "--json"])
-            self.assertTrue(read_cli.call_args.args[0][0].endswith("vibe-request-queue"))
+            self.assertEqual(which.call_args_list[0].args, ("vibe-agent-workspace",))
+            self.assertEqual(which.call_args.args, (expected,))
+            self.assertEqual(read_cli.call_args.args[0][0], expected)
             self.assertFalse(result["queue_api"]["api_ready"])
             self.assertEqual(result["queue_api"]["operation"], "queue-list")
 
@@ -673,7 +677,7 @@ class UnifiedQueueProjectionTests(unittest.TestCase):
             with patch.dict(os.environ, HERDR_SOCKET_PATH=str(socket)), patch.object(hud, "rpc", rpc), \
                     patch.object(hud, "identity", lambda pane: identity(pane, rpc)), \
                     patch.object(hud, "process_stamp", lambda pid: parent["agent"]), \
-                    patch.object(hud.os, "access", return_value=True), \
+                    patch.object(hud.shutil, "which", return_value="vibe-agent-workspace"), \
                     patch.object(hud.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(payload))) as cli:
                 old = save()
                 self.assertTrue(hud.current_task(old)["parent_unbound"])

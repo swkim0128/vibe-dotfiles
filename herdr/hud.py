@@ -711,9 +711,12 @@ def current_task(scope):
         if (len(processes) != 1 or processes[0].get("cwd") != cwd
                 or not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir()):
             raise ScopeError("parent pane and Codex cwd do not match")
-    cli = shutil.which("vibe-request-queue") or str(Path.home() / ".local/bin/vibe-request-queue")
-    if not os.access(cli, os.X_OK):
-        raise ValueError("public vibe-request-queue CLI unavailable")
+    for name in ("vibe-agent-workspace", "vibe-request-queue"):
+        cli = shutil.which(name) or shutil.which(str(Path.home() / ".local/bin" / name))
+        if cli:
+            break
+    else:
+        raise ValueError("public vibe-agent-workspace CLI unavailable")
     timeout = float(scope.get("queue_timeout_seconds", 4))
     if not 0 < timeout <= 10:
         raise ValueError("invalid queue observation deadline")
