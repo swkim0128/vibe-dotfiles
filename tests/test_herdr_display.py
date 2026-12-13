@@ -693,10 +693,14 @@ class UnifiedQueueProjectionTests(unittest.TestCase):
                  for key in (39, 20, 1)]
         payload = {"api_version": "queue/v1", "api_ready": True, "scope": "queue",
                    "items": items, "ordering": {"mode": "tree"}}
-        with patch.object(hud, "bound_parent", return_value={"state": "parent_unbound"}), \
+        with patch.object(hud, "bound_parent", side_effect=AssertionError), \
+                patch.object(hud, "dashboard", side_effect=AssertionError), \
+                patch.object(hud, "rpc", side_effect=AssertionError), \
+                patch.object(hud, "attach_task_results", side_effect=AssertionError), \
                 patch.object(hud.shutil, "which", return_value="vibe-agent-workspace"), \
                 patch.object(hud.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(payload))) as cli:
-            rows = hud.current_task({"defer_task_results": True})["records"]
+            rows = hud.bar_queue(4)["records"]
+        self.assertEqual(cli.call_args.args[0], ["vibe-agent-workspace", "queue-list", "--all", "--json"])
         self.assertEqual(cli.call_count, 1)
         self.assertEqual([row["id"] for row in rows], [39, 20, 1])
         self.assertEqual(rows[0]["business_workflow"], workflow)
@@ -934,17 +938,15 @@ with log.open("a") as out:
 fixture = json.loads((root / "fixture.json").read_text())
 case = fixture["case"]
 parent = {"pane_id":"w2:p1", "tab_id":"w2:t1", "workspace_id":"w2", "terminal_id":"parent", "agent":"codex"}
-bar = {"pane_id":"w2:p3", "tab_id":"w2:t1", "workspace_id":"w2", "terminal_id":"bar", "agent":None}
+bar = {"pane_id":"w2:p3", "tab_id":"w2:t1", "workspace_id":"w2", "terminal_id":"bar", "label":"현재 상태 · TUI", "agent":None}
 if args[:2] == ["pane", "get"]:
-    pane = dict(parent if args[2] == "w2:p1" else bar)
-    if case == "wrong_parent" and args[2] == "w2:p1":
-        pane["tab_id"] = "w-other:t1"
+    pane = dict(bar)
     if case == "terminal_changed" and args[2] == "w2:p3":
         pane["terminal_id"] = "replacement"
     result = {"pane":pane}
 elif args[:2] == ["pane", "list"]:
-    panes = [parent]
-    if case != "empty":
+    panes = [] if case == "wrong_tab" else [parent]
+    if case not in ("empty", "wrong_tab"):
         panes.append(bar)
     if case == "duplicate":
         panes.append({**bar, "pane_id":"w2:p4", "terminal_id":"second"})
@@ -985,6 +987,7 @@ print(json.dumps({"result":result}))
             args.append(mode)
         result = subprocess.run(args, env={**self.env, **environment}, capture_output=True, text=True, timeout=10)
         calls = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertFalse(any("w2:p1" in call or "session" in call for call in calls), calls)
         return result, calls
 
     def test_TOGGLE_01_missing_tui_uses_exact_existing_ensure_argv(self):
@@ -993,7 +996,7 @@ print(json.dumps({"result":result}))
                 result, calls = self.invoke("empty", mode)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual([call for call in calls if call[0] == "runner"],
-                                 [["runner", "bar", "ensure", "--tab", "w2:t1", "--parent-pane", "w2:p1"]])
+                                 [["runner", "bar", "ensure", "--tab", "w2:t1"]])
                 self.assertFalse(any(call[:3] == ["herdr", "plugin", "pane"] for call in calls))
 
     def test_TOGGLE_02_only_verified_status_pane_closes_or_reuses(self):
@@ -1002,12 +1005,12 @@ print(json.dumps({"result":result}))
                 result, calls = self.invoke("single", mode)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 mutations = [call for call in calls if call[0] == "runner" or call[:4] == ["herdr", "plugin", "pane", "close"]]
-                expected = [["runner", "bar", "ensure", "--tab", "w2:t1", "--parent-pane", "w2:p1"]] if mode else [["herdr", "plugin", "pane", "close", "w2:p3"]]
+                expected = [["runner", "bar", "ensure", "--tab", "w2:t1"]] if mode else [["herdr", "plugin", "pane", "close", "w2:p3"]]
                 self.assertEqual(mutations, expected)
                 self.assertFalse(any("resize" in call or "--relaunch" in call or "w2:p9" in call for call in calls))
 
     def test_TOGGLE_03_uncertain_identity_or_layout_creates_and_closes_nothing(self):
-        for case in ("wrong_parent", "duplicate", "terminal_changed", "pid_changed", "bad_layout", "foreign_binary"):
+        for case in ("wrong_tab", "duplicate", "terminal_changed", "pid_changed", "bad_layout", "foreign_binary"):
             for mode in (None, "ensure"):
                 with self.subTest(case=case, mode=mode):
                     result, calls = self.invoke(case, mode)
@@ -1032,6 +1035,7 @@ print(json.dumps({"result":result}))
         self.assertEqual(actions["toggle-bar"], ["bash", "../../../bin/herdr-bar-control.sh"])
         self.assertEqual(actions["bar"], ["bash", "../../../bin/herdr-bar-control.sh", "ensure"])
         panes = {entry["id"]: entry["command"] for entry in plugin["panes"]}
+        self.assertEqual(panes["popup"][-1], 'exec "$HOME/.config/herdr/vibe-herdr" status-popup')
         self.assertEqual(panes["tui"], ["bash", "-c", 'exec "$HOME/.config/herdr/vibe-herdr" view'])
         declaration = (HERDR.parent / "manifests/common.conf").read_text()
         self.assertIn('"herdr_config|.config/herdr/bar-control.sh|bin/herdr-bar-control.sh"', declaration)

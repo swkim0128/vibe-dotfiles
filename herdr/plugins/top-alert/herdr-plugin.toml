@@ -44,4 +44,4 @@ title = "현재 상태 · 팝업"
 placement = "popup"
 width = 68
 height = 16
-command = ["../../runtime/target/release/vibe-herdr", "view"]
+command = ["bash", "-c", 'exec "$HOME/.config/herdr/vibe-herdr" status-popup']

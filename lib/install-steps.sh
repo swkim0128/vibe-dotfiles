@@ -263,7 +263,7 @@ else
   warn "Herdr 설정은 reload했지만 하단 TUI 배치 미완료 — 위 오류와 복구 명령을 확인하세요."
   echo '    ~/.config/herdr/vibe-herdr bar ensure --current'
 fi
-warn "기존 TUI를 재사용한 경우 실행 중인 바이너리 변경 반영은 미확인입니다. 공식 부모가 연결된 Codex pane에서 명시 교체: ~/.config/herdr/vibe-herdr bar ensure --current --parent-current --relaunch"
+warn "실행 중인 하단은 기존 판본을 유지합니다. 독립 갱신을 지원하는 하단에서만 Ctrl+r을 사용하세요."
 warn "Herdr 본체 높이 패치는 자동 설치하지 않습니다. 목표 높이 오류가 나면 $DOTFILES/herdr/patches/README.md의 본체 반영 절차가 필요합니다."
 }
 

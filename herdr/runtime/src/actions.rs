@@ -1,4 +1,4 @@
-use super::{home, plain, rpc_timeout, run, string, subagent_scope, Result};
+use super::{plain, rpc_timeout, run, string, subagent_scope, Result};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::env;
@@ -184,9 +184,6 @@ impl Actions {
             }
             Err(error) => {
                 self.message = format!("발신하지 않음 · {error}");
-                if !self.message.contains("Codex 패널에서 실행:") {
-                    self.message.push_str(&format!(" · Codex 패널에서 실행: {} bar ensure --current --parent-current --relaunch", home().join(".config/herdr/vibe-herdr").display()));
-                }
             }
         }
     }
@@ -291,7 +288,7 @@ impl Drop for Actions {
 }
 
 fn checked_target(scope: Option<&Value>) -> Result<(String, String)> {
-    let reconnect = format!("Codex 패널에서 실행: {} bar ensure --current --parent-current --relaunch", home().join(".config/herdr/vibe-herdr").display());
+    let reconnect = "상태 팝업의 대화 연결을 확인하세요";
     let scope = scope.ok_or_else(|| format!("부모 대화 미연결 · {reconnect}"))?;
     let parent_id = scope["parent_pane"].as_str().ok_or("missing parent pane")?;
     let view_id = scope["view_pane"].as_str().ok_or("missing view pane")?;

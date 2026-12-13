@@ -1,13 +1,12 @@
 //! Manual, bounded layout repair. Never replaces a terminal or closes a pane.
-use super::{rpc_timeout, scope_path, string, subagent_scope, view_options, Result};
+use super::{rpc_timeout, string, Result};
 use fs2::FileExt;
 use serde_json::{json, Value};
 use std::env;
 use std::fs::OpenOptions;
-use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn call(method: &str, params: Value) -> Result<Value> {
     rpc_timeout(method, params, Duration::from_secs(5))
@@ -37,29 +36,23 @@ fn installed_image(home: &Path, current: &Path) -> Result<PathBuf> {
     Ok(image)
 }
 
-pub(super) fn refresh_command(pane: Option<&str>, current: &Path) -> Result<std::process::Command> {
-    let pane = pane.ok_or("missing bar pane")?;
-    let path = scope_path(pane)?;
-    let saved = super::saved_scope(&path)?;
+pub(super) fn refresh_command(current: &Path) -> Result<std::process::Command> {
     let home = super::home();
     let link = home.join(".config/herdr/vibe-herdr");
-    if saved["view_pid"] != std::process::id() || saved["view_pane"] != pane
-        || env::args_os().next().as_deref() != Some(link.as_os_str())
+    if env::args_os().next().as_deref() != Some(link.as_os_str())
         || env::var_os("VIBE_HERDR_HUD_ADAPTER").is_some() {
         return Err("not this installed view".into());
     }
     let image = installed_image(&home, current)?;
     let check = super::run(image.to_str().ok_or("invalid bar path")?,
         &["config-check"], Duration::from_secs(2))?;
-    // The launch symlink now resolves to the candidate, while this PID is still
-    // running the old image. Never renew a stale binding during a refresh.
-    let live = super::scope_for_image(&string(&saved,"parent_pane"), pane,
-        &string(&saved,"api_url"), &image)?;
-    if serde_json::from_str::<Value>(&check)?["bar_refresh"] != 1 || live != saved
-        || super::saved_scope(&path)? != saved || installed_image(&home, current)? != image {
-        return Err("bar version or binding changed".into());
+    if serde_json::from_str::<Value>(&check)?["bar_refresh"] != 2
+        || installed_image(&home, current)? != image {
+        return Err("independent bar version changed or unsupported".into());
     }
-    let mut command = std::process::Command::new(link);
+    let mut command = std::process::Command::new(image);
+    use std::os::unix::process::CommandExt;
+    command.arg0(link);
     command.arg("view");
     Ok(command)
 }
@@ -118,61 +111,46 @@ fn same_shape(a: &Value, b: &Value) -> bool {
         && same_shape(&a["second"], &b["second"])
 }
 
-fn process(pane: &Value) -> Result<(bool, Value)> {
-    let info =
-        call("pane.process_info", json!({"pane_id":pane["pane_id"]}))?["process_info"].clone();
-    let processes = info["foreground_processes"]
-        .as_array()
-        .ok_or("전경 프로세스를 확인할 수 없습니다")?;
-    if processes.is_empty() || info["shell_pid"].as_u64().is_none() {
-        return Err("전경 프로세스가 준비되지 않았습니다. 잠시 후 다시 실행하세요".into());
-    }
-    let executable = env::current_exe()?.canonicalize()?;
-    let mut is_bar = false;
-    let mut cli_pids = Vec::new();
-    for process in processes {
-        if matches!(process["name"].as_str(), Some("codex" | "claude" | "agy")) {
-            cli_pids.push(process["pid"].clone());
-        }
-        let argv = process["argv"].as_array();
-        let first = argv
-            .and_then(|v| v.first())
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let path = if Path::new(first).is_absolute() {
-            PathBuf::from(first)
-        } else {
-            PathBuf::from(string(process, "cwd")).join(first)
-        };
-        let same_binary = path.canonicalize().is_ok_and(|path| path == executable);
-        if same_binary && argv.is_some_and(|v| {
-            if v.get(1).and_then(Value::as_str) != Some("view") { return false; }
-            let options = v.iter().skip(2).map(Value::as_str).collect::<Option<Vec<_>>>();
-            options.is_some_and(|values| view_options(&values.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_ok())
-        }) {
-            is_bar = true;
-        }
-        if !same_binary && process["name"] == "vibe-herdr" {
-            return Err("상태 실행기의 실제 경로를 확인할 수 없습니다".into());
-        }
-    }
-    Ok((
-        is_bar,
-        json!({"terminal_id":pane["terminal_id"],"shell_pid":info["shell_pid"],"cli_pids":cli_pids}),
-    ))
+// The plugin label narrows the candidates. Only the HUD may be probed for its executable.
+fn check_bar(pane: &Value) -> Result<()> {
+    let info = call("pane.process_info", json!({"pane_id":pane["pane_id"]}))?;
+    let processes = info["process_info"]["foreground_processes"].as_array()
+        .ok_or("상태 실행기를 확인할 수 없습니다")?;
+    let exe = env::current_exe()?.canonicalize()?;
+    let matches = processes.iter().filter(|process| {
+        let Some(argv) = process["argv"].as_array() else { return false; };
+        process["name"] == "vibe-herdr" && argv.len() == 2 && argv[1] == "view"
+            && argv[0].as_str().is_some_and(|path| Path::new(path).is_absolute()
+                && Path::new(path).canonicalize().is_ok_and(|path| path == exe))
+    }).count();
+    if matches != 1 { return Err("하단 실행기를 유일하게 확인하지 못했습니다".into()); }
+    Ok(())
 }
 
-fn wait_for_bar(pane: &Value) -> Result<Value> {
-    let deadline = Instant::now() + Duration::from_millis(900);
-    loop {
-        if let Ok((true, identity)) = process(pane) {
-            return Ok(identity);
+fn members(tab: &str, layout: &Value) -> Result<Vec<Value>> {
+    let workspace = layout["workspace_id"].as_str().filter(|id| !id.is_empty())
+        .ok_or("탭 작업공간을 확인할 수 없습니다")?;
+    let result = call("pane.list", json!({"workspace_id":workspace}))?;
+    let mut panes = Vec::new();
+    for pane in result["panes"].as_array().ok_or("탭 배치를 확인할 수 없습니다")?
+        .iter().filter(|pane| pane["tab_id"] == tab) {
+        if pane["workspace_id"] != workspace || string(pane, "terminal_id").is_empty()
+            || string(pane, "pane_id").is_empty() {
+            return Err("탭 terminal ID가 불명확합니다".into());
         }
-        if Instant::now() >= deadline {
-            return Err("새 상태 TUI의 실행을 확인하지 못했습니다".into());
-        }
-        std::thread::sleep(Duration::from_millis(40));
+        panes.push(json!({"pane_id":pane["pane_id"], "terminal_id":pane["terminal_id"],
+                          "label":pane["label"]}));
     }
+    Ok(panes)
+}
+
+fn verify_terminals(tab: &str, layout: &Value, work: &[Value]) -> Result<()> {
+    let current = members(tab, layout)?;
+    if work.iter().any(|old| !current.iter().any(|pane| pane["pane_id"] == old["pane_id"]
+        && pane["terminal_id"] == old["terminal_id"])) {
+        return Err("작업 terminal ID가 변경되었습니다".into());
+    }
+    Ok(())
 }
 
 fn export(tab: &str) -> Result<Value> {
@@ -247,116 +225,19 @@ fn move_back(pane: &str, tab: &str, target: &str, direction: &str, ratio: f64) -
     Ok(())
 }
 
-fn relaunch(tab: &str, old: &str, work: &[(Value, Value)], tree: &Value,
-    config: &Value, scope: &(String, String), ratio: f64, rows: u64) -> Result<Value> {
-    let old_pane = call("pane.get", json!({"pane_id":old}))?["pane"].clone();
-    let (is_bar, old_identity) = process(&old_pane)?;
-    if !is_bar { return Err("교체 대상이 상태 TUI가 아닙니다".into()); }
-    call("layout.set_split_ratio", json!({"tab_id":tab,"path":[],"ratio":ratio}))?;
-    measured_height(old, rows)?;
-    let opened = call("plugin.pane.open", json!({"plugin_id":config["plugin_id"],
-        "entrypoint":config["entrypoint"],"placement":config["placement"],
-        "target_pane_id":old,"direction":config["direction"],"focus":false}))?;
-    let new = string(&opened["plugin_pane"]["pane"], "pane_id");
-    if new.is_empty() { return Err("새 상태 pane을 식별하지 못했습니다. 기존 TUI는 유지합니다".into()); }
-    let mut new_identity = None;
-    let mut old_closed = false;
-    let outcome = (|| -> Result<Value> {
-        let pane = call("pane.get", json!({"pane_id":new}))?["pane"].clone();
-        if pane["tab_id"] != tab || pane["workspace_id"] != old_pane["workspace_id"] {
-            return Err("새 상태 TUI의 실행·위치를 확인하지 못했습니다. 기존 TUI는 유지합니다".into());
-        }
-        new_identity = Some(wait_for_bar(&pane)?);
-        let binding = subagent_scope(&scope.0, &new, &scope.1)?;
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(scope_path(&new)?)?;
-        write!(file, "{binding}")?;
-        let nested = export(tab)?;
-        if !same_shape(&nested["root"]["first"], tree)
-            || nested["root"]["second"]["direction"] != config["direction"]
-            || nested["root"]["second"]["first"]["pane_id"] != old
-            || nested["root"]["second"]["second"]["pane_id"] != new {
-            return Err("기존 작업 분할 보존을 확인하지 못했습니다. 기존 TUI는 유지합니다".into());
-        }
-        for (pane, identity) in work {
-            let live = call("pane.get", json!({"pane_id":pane["pane_id"]}))?["pane"].clone();
-            if process(&live)?.1 != *identity { return Err("작업 프로세스 또는 terminal ID가 변경되었습니다".into()); }
-        }
-        let live_old = call("pane.get", json!({"pane_id":old}))?["pane"].clone();
-        if process(&live_old)? != (true, old_identity.clone()) {
-            return Err("기존 TUI의 실행 주체가 변경되어 종료하지 않았습니다".into());
-        }
-        call("pane.close", json!({"pane_id":old}))?;
-        old_closed = true;
-        let current = export(tab)?;
-        if !same_shape(&current["root"]["first"], tree)
-            || current["root"]["second"]["pane_id"] != new {
-            return Err("교체 후 작업 분할 보존을 확인하지 못했습니다".into());
-        }
-        call("layout.set_split_ratio", json!({"tab_id":tab,"path":[],"ratio":ratio}))?;
-        let height = measured_height(&new, rows)?;
-        for (pane, identity) in work {
-            let live = call("pane.get", json!({"pane_id":pane["pane_id"]}))?["pane"].clone();
-            if process(&live)?.1 != *identity { return Err("교체 후 작업 프로세스 또는 terminal ID가 변경되었습니다".into()); }
-        }
-        Ok(json!({"tab_id":tab,"pane_id":new,"previous_pane_id":old,"ratio":ratio,
-            "height_rows":height,"status":"relaunched","subagents":"opted_in_identity_unverified"}))
-    })();
-    if outcome.is_err() && !old_closed {
-        if let Some(identity) = new_identity {
-            if let Ok(live) = call("pane.get", json!({"pane_id":new})) {
-                if process(&live["pane"]).is_ok_and(|current| current == (true, identity)) {
-                    if call("pane.close", json!({"pane_id":new})).is_ok() {
-                        if let Ok(path) = scope_path(&new) { let _ = std::fs::remove_file(path); }
-                    }
-                }
-            }
-        }
-    }
-    outcome
-}
-
-pub(super) fn renew_scope(path: &Path, saved: &Value, live: &Value) -> Result<()> {
-    let guard = std::fs::File::open(path)?;
-    guard.try_lock_exclusive()?;
-    if !super::same_location(saved, live) || super::saved_scope(path)? != *saved {
-        return Err("scope changed during renewal".into());
-    }
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
-    let result = (|| -> Result<()> {
-        write!(file, "{live}")?;
-        if subagent_scope(&string(live,"parent_pane"), &string(live,"view_pane"), &string(live,"api_url"))? != *live {
-            return Err("parent changed during renewal".into());
-        }
-        std::fs::rename(&temp, path)?;
-        let _ = std::fs::remove_file(path.with_extension("observation.json"));
-        Ok(())
-    })();
-    if result.is_err() { let _ = std::fs::remove_file(temp); }
-    result
-}
-
-fn ensure(tab: &str, config: &Value, scope: Option<&(String, String)>, replace: bool) -> Result<Value> {
-    let snapshot = call("session.snapshot", json!({}))?["snapshot"].clone();
+fn ensure(tab: &str, config: &Value) -> Result<Value> {
     let original = export(tab)?;
     if original["zoomed"] == true {
         return Err("확대된 탭은 재배치하지 않습니다. 먼저 확대를 해제하세요".into());
     }
-    let panes = snapshot["panes"]
-        .as_array()
-        .ok_or("pane 목록이 없습니다")?
-        .iter()
-        .filter(|pane| pane["tab_id"] == tab)
-        .cloned()
-        .collect::<Vec<_>>();
     let mut bars = Vec::new();
     let mut work = Vec::new();
-    for pane in &panes {
-        let (is_bar, identity) = process(pane)?;
-        if is_bar {
-            bars.push(string(pane, "pane_id"));
+    for pane in members(tab, &original)? {
+        if pane["label"] == "현재 상태 · TUI" {
+            check_bar(&pane)?;
+            bars.push(string(&pane, "pane_id"));
         } else {
-            work.push((pane.clone(), identity));
+            work.push(pane);
         }
     }
     if bars.len() > 1 {
@@ -366,53 +247,28 @@ fn ensure(tab: &str, config: &Value, scope: Option<&(String, String)>, replace: 
         return Err("작업 pane이 없습니다. 기존 화면을 유지합니다".into());
     }
     let previous_bar = bars.first().cloned();
-    if let (Some((parent,url)), Some(bar), false) = (scope, previous_bar.as_deref(), replace) {
-        let path = scope_path(bar)?;
-        if let (Ok(saved), Ok(live)) = (super::saved_scope(&path), subagent_scope(parent, bar, url)) {
-            if super::same_location(&saved, &live) && !live["parent_session"].is_null() {
-                if saved != live { renew_scope(&path, &saved, &live)?; }
-                return ensure(tab, config, None, false);
-            }
-        }
-        return Ok(json!({"tab_id":tab,"pane_id":previous_bar,"status":"scope_requires_relaunch",
-            "message":"기존 상태 TUI를 보존했습니다. 직접 닫은 뒤 같은 scope 명령으로 새로 여세요."}));
-    }
-    if let Some((parent, _)) = scope {
-        if !work.iter().any(|(pane, _)| pane["pane_id"].as_str() == Some(parent.as_str()) && matches!(pane["agent"].as_str(), Some("codex" | "claude" | "agy"))) {
-            return Err("명시한 부모 Codex pane이 이 탭에 없습니다".into());
-        }
-    }
     let worktree = without(&original["root"], previous_bar.as_deref().unwrap_or(""))
         .ok_or("작업 분할이 없습니다")?;
-    let (ratio, target_rows) = desired_size(&string(&work[0].0, "pane_id"), &worktree, config)?;
+    let (ratio, target_rows) = desired_size(&string(&work[0], "pane_id"), &worktree, config)?;
     let correctly_placed = previous_bar.as_ref().is_some_and(|bar| {
         original["root"]["type"] == "split"
             && original["root"]["direction"] == config["direction"]
             && original["root"]["second"]["pane_id"] == *bar
             && same_shape(&original["root"]["first"], &worktree)
     });
-    if replace {
-        if !correctly_placed { return Err("명시 교체는 기존 전체 폭 하단 TUI에서만 지원합니다".into()); }
-        return relaunch(tab, previous_bar.as_deref().unwrap(), &work, &worktree,
-            config, scope.ok_or("명시 교체에는 --parent-pane이 필요합니다")?, ratio, target_rows);
-    }
     if correctly_placed {
         call(
             "layout.set_split_ratio",
             json!({"tab_id":tab,"path":[],"ratio":ratio}),
         )?;
         let current = export(tab)?;
-        if !same_shape(&current["root"]["first"], &worktree)
+        if current["focused_pane_id"] != original["focused_pane_id"]
+            || !same_shape(&current["root"]["first"], &worktree)
             || current["root"]["second"]["pane_id"] != previous_bar.as_deref().unwrap()
         {
             return Err("기존 상태 분할 보존 검증에 실패했습니다".into());
         }
-        for (pane, identity) in &work {
-            let live = call("pane.get", json!({"pane_id":pane["pane_id"]}))?["pane"].clone();
-            if process(&live)?.1 != *identity {
-                return Err("작업 프로세스 또는 terminal ID가 변경되었습니다".into());
-            }
-        }
+        verify_terminals(tab, &current, &work)?;
         let height = measured_height(previous_bar.as_deref().unwrap(), target_rows)?;
         return Ok(json!({"tab_id":tab,"pane_id":previous_bar,"ratio":ratio,"height_rows":height,"status":"reused"}));
     }
@@ -439,9 +295,7 @@ fn ensure(tab: &str, config: &Value, scope: Option<&(String, String)>, replace: 
     }
     let mut parked = Vec::new();
     let outcome = (|| -> Result<Value> {
-        let bar = if correctly_placed {
-            previous_bar.clone().unwrap()
-        } else {
+        let bar = {
             if let Some(bar) = &previous_bar {
                 parked.push((bar.clone(),format!("herdr pane move {bar} --tab {tab} --split {} --target-pane {anchor} --ratio {ratio} --no-focus",string(config,"direction"))));
                 park(bar, &string(&original, "workspace_id"), config)?;
@@ -483,64 +337,17 @@ fn ensure(tab: &str, config: &Value, scope: Option<&(String, String)>, replace: 
         {
             return Err("분할 보존 검증에 실패했습니다".into());
         }
-        for (pane, identity) in &work {
-            let live = call("pane.get", json!({"pane_id":pane["pane_id"]}))?["pane"].clone();
-            if process(&live)?.1 != *identity {
-                return Err("작업 프로세스 또는 terminal ID가 변경되었습니다".into());
-            }
-        }
+        verify_terminals(tab, &current, &work)?;
         let height = measured_height(&bar, target_rows)?;
-        // Restore a temporarily displaced selection, then the originally active tab.
-        let selected = string(&original, "focused_pane_id");
-        if current["focused_pane_id"] != selected {
-            let (origin, focus_direction) =
-                if secondary.as_ref().is_some_and(|second| *second == selected) {
-                    (anchor.clone(), direction.clone())
-                } else if selected == anchor {
-                    (
-                        secondary.clone().unwrap_or_else(|| bar.clone()),
-                        if secondary.is_none() || direction == "down" {
-                            "up"
-                        } else {
-                            "left"
-                        }
-                        .into(),
-                    )
-                } else {
-                    (
-                        secondary.clone().unwrap_or_else(|| anchor.clone()),
-                        "down".into(),
-                    )
-                };
-            call(
-                "pane.focus_direction",
-                json!({"pane_id":origin,"direction":focus_direction}),
-            )?;
-            if snapshot["focused_tab_id"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty())
-            {
-                call("tab.focus", json!({"tab_id":snapshot["focused_tab_id"]}))?;
-            }
+        if current["focused_pane_id"] != original["focused_pane_id"] {
+            return Err("배치 중 선택이 바뀌어 추가 포커스 조작을 중단했습니다".into());
         }
-        if let Some((parent, url)) = scope {
-            let pane = call("pane.get", json!({"pane_id":bar}))?["pane"].clone();
-            wait_for_bar(&pane)?;
-            let binding = subagent_scope(parent, &bar, url)?;
-            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
-                .open(scope_path(&bar)?)?;
-            write!(file, "{binding}")?;
-        }
-        Ok(json!({"tab_id":tab,"pane_id":bar,"ratio":ratio,"height_rows":height,
-            "status":if correctly_placed {"reused"} else {"restored"},
-            "subagents":if scope.is_some() {"opted_in_identity_unverified"} else {"disabled"}}))
+        Ok(json!({"tab_id":tab,"pane_id":bar,"ratio":ratio,"height_rows":height,"status":"restored"}))
     })();
     outcome.map_err(|error| {
+        let current = members(tab, &original).unwrap_or_default();
         let recovery = parked.iter().filter_map(|(pane,command)| {
-            match call("pane.get",json!({"pane_id":pane})) {
-                Ok(live) if live["pane"]["tab_id"] == tab => None,
-                _ => Some(command.clone()),
-            }
+            (!current.iter().any(|item| item["pane_id"] == *pane)).then_some(command.clone())
         }).collect::<Vec<_>>().join("\n");
         if recovery.is_empty() { error } else {
             format!("{error}\n임시 이동한 pane이 남아 있습니다. 먼저 원래 탭으로 복귀한 뒤 다시 배치하세요:\n{recovery}").into()
@@ -549,36 +356,7 @@ fn ensure(tab: &str, config: &Value, scope: Option<&(String, String)>, replace: 
 }
 
 pub(super) fn entry(args: &[String]) -> Result<()> {
-    let replace = args.iter().any(|arg| arg == "--relaunch");
-    if args.iter().filter(|arg| arg.as_str() == "--relaunch").count() > 1 {
-        return Err("--relaunch는 한 번만 지정하세요".into());
-    }
-    let parent_current = args.iter().any(|arg| arg == "--parent-current");
-    if args.iter().filter(|arg| arg.as_str() == "--parent-current").count() > 1
-        || parent_current && args.iter().any(|arg| arg == "--parent-pane") {
-        return Err("--parent-current와 --parent-pane 중 하나만 한 번 지정하세요".into());
-    }
-    let mut args = args.iter().filter(|arg| arg.as_str() != "--relaunch").cloned().collect::<Vec<_>>();
-    if let Some(index) = args.iter().position(|arg| arg == "--parent-current") {
-        let context: Value = serde_json::from_str(
-            &env::var("HERDR_PLUGIN_CONTEXT_JSON").unwrap_or("{}".into()),
-        )?;
-        let invoked = context["pane_id"].as_str().filter(|id| !id.is_empty());
-        let inherited = env::var("HERDR_PANE_ID").ok().filter(|id| !id.is_empty());
-        if invoked.is_some() && inherited.as_deref().is_some_and(|id| Some(id) != invoked) {
-            return Err("호출 pane 문맥이 다릅니다. Codex pane에서 ~/.config/herdr/vibe-herdr bar ensure --current --parent-current를 실행하세요".into());
-        }
-        let parent = invoked.map(str::to_owned).or(inherited)
-            .ok_or("호출 pane 문맥이 없습니다. Codex pane에서 prefix+i 또는 prefix+ㅑ를 사용하세요")?;
-        let pane = call("pane.get", json!({"pane_id":parent}))?["pane"].clone();
-        if !matches!(pane["agent"].as_str(), Some("codex" | "claude" | "agy")) || (pane["agent"] == "codex" && pane["agent_session"].is_null()) {
-            return Err("호출 pane의 공식 Codex 부모 대화가 없습니다. Codex pane에서 prefix+i 또는 prefix+ㅑ를 사용하세요. 기존 pane은 유지합니다".into());
-        }
-        args.splice(index..=index, ["--parent-pane".to_owned(), parent]);
-    }
-    let option_start = args.iter().position(|arg| arg == "--parent-pane").unwrap_or(args.len());
-    let scope = view_options(&args[option_start..])?;
-    let tab = match &args[..option_start] {
+    let tab = match args {
         [command, flag, tab] if command == "ensure" && flag == "--tab" => tab.clone(),
         [command, flag] if command == "ensure" && flag == "--current" => {
             let context: Value = serde_json::from_str(
@@ -591,7 +369,7 @@ pub(super) fn entry(args: &[String]) -> Result<()> {
                 .or_else(|| env::var("HERDR_TAB_ID").ok())
                 .ok_or("현재 탭 문맥이 없습니다. bar ensure --tab <ID>로 지정하세요")?
         }
-        _ => return Err("사용법: vibe-herdr bar ensure --current|--tab <ID> [--parent-current|--parent-pane <ID> [--api-url <URL>]] [--relaunch]".into()),
+        _ => return Err("사용법: vibe-herdr bar ensure --current|--tab <ID>".into()),
     };
     let view = super::load_view()?;
     let config = super::load_bar(&view)?;
@@ -604,7 +382,7 @@ pub(super) fn entry(args: &[String]) -> Result<()> {
         .open(socket.with_extension("vibe-bar.lock"))?;
     lock.try_lock_exclusive()
         .map_err(|_| "다른 상태 배치 명령이 실행 중입니다. 잠시 후 다시 실행하세요")?;
-    let outcome = ensure(&tab,&config,scope.as_ref(),replace);
+    let outcome = ensure(&tab, &config);
     match outcome {
         Ok(result) => { println!("{result}"); Ok(()) },
         Err(error) => Err(format!("{error}\n기존 작업 pane은 닫지 않았습니다. 현재 위치 확인: herdr pane list\n다시 배치: ~/.config/herdr/vibe-herdr bar ensure --tab {tab}").into()),

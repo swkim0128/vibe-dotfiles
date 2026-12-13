@@ -715,14 +715,37 @@ fn usage() -> Result<()> {
     Ok(())
 }
 
-fn view_options(args: &[String]) -> Result<Option<(String, String)>> {
+fn renew_scope(path: &Path, saved: &Value, live: &Value) -> Result<()> {
+    use fs2::FileExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let guard = std::fs::File::open(path)?;
+    guard.try_lock_exclusive()?;
+    if !same_location(saved, live) || saved_scope(path)? != *saved {
+        return Err("scope changed during renewal".into());
+    }
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+    let result = (|| -> Result<()> {
+        write!(file, "{live}")?;
+        if subagent_scope(&string(live,"parent_pane"), &string(live,"view_pane"), &string(live,"api_url"))? != *live {
+            return Err("parent changed during renewal".into());
+        }
+        std::fs::rename(&temp, path)?;
+        let _ = std::fs::remove_file(path.with_extension("observation.json"));
+        Ok(())
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(temp); }
+    result
+}
+
+fn popup_options(args: &[String]) -> Result<Option<(String, String)>> {
     match args {
         [] => Ok(None),
         [flag, pane] if flag == "--parent-pane" && !pane.is_empty() =>
             Ok(Some((pane.clone(), env::var("VIBE_SUBAGENTS_API_URL").unwrap_or_default()))),
         [flag, pane, api, url] if flag == "--parent-pane" && !pane.is_empty() && api == "--api-url" =>
             Ok(Some((pane.clone(), url.clone()))),
-        _ => Err("사용법: view [--parent-pane <pane-id> [--api-url <loopback dashboard URL>]]".into()),
+        _ => Err("사용법: status-popup [--parent-pane <pane-id> [--api-url <loopback dashboard URL>]]".into()),
     }
 }
 
@@ -783,7 +806,7 @@ fn scope_for_image(parent_id: &str, pane_id: &str, api_url: &str, executable: &P
         let path = if Path::new(first).is_absolute() { PathBuf::from(first) }
             else { PathBuf::from(string(process,"cwd")).join(first) };
         path.canonicalize().is_ok_and(|path| path == executable)
-            && argv.get(1).and_then(Value::as_str) == Some("view")
+            && argv.get(1).and_then(Value::as_str) == Some("status-popup")
     }).filter_map(|process| process["pid"].as_u64()).collect::<Vec<_>>();
     if view_pids.len() != 1 { return Err("TUI process is not ready or unique; no scope was installed".into()); }
     if fs::metadata(&socket)?.ino() != generation { return Err("socket changed".into()); }
@@ -819,7 +842,7 @@ fn live_scope(pane: &str, options: Option<&(String,String)>, path: Option<&Path>
             saved["api_url"].as_str().ok_or("missing URL")?)?;
         if !same_location(&saved, &current) { return Err("scope location changed".into()); }
         if saved != current {
-            bar::renew_scope(path, &saved, &current)?;
+            renew_scope(path, &saved, &current)?;
         }
         let mut current = current;
         current["scope_inode"] = json!(fs::symlink_metadata(path)?.ino());
@@ -2027,8 +2050,7 @@ fn task_overlay(output: &mut [Vec<u8>], width: u16, height: u16, task: &Value, o
         lines.push(format!("갱신 실패 · 마지막 조회 {}", string(task, "observed_at")));
     }
     if task["state"] != "observed" {
-        connection_lines.push(format!("연결 확인 후 Codex 패널에서 실행: {} bar ensure --current --parent-current --relaunch",
-            home().join(".config/herdr/vibe-herdr").display()));
+        connection_lines.push("상태 팝업의 대화 연결을 확인하세요".into());
     }
     for record in task["records"].as_array().into_iter().flatten().filter(|record| record["id"].as_i64() == selected) {
         if company {
@@ -2424,15 +2446,125 @@ impl Drop for Screen {
     }
 }
 
-fn view(args: &[String]) -> Result<()> {
+fn indicators(cache: &Path, ace_inbox: &mut ace_inbox::AceInbox) -> (Value, String, String) {
+    let values = metrics();
+    let notifications = dock(cache);
+    let notifications = match (slack_mentions::latest_notice(), ace_inbox.notice(cache)) {
+        (Some(slack), Some(ace)) => format!("{slack} · {ace} · {notifications}"),
+        (Some(slack), None) => format!("{slack} · {notifications}"),
+        (None, Some(ace)) => format!("{ace} · {notifications}"),
+        (None, None) if !notifications.starts_with("알림") => format!("알림 {notifications}"),
+        (None, None) => notifications,
+    };
+    let date = quick("date", &["+%Y-%m-%d %H:%M:%S"]).unwrap_or("시각 미확인".into());
+    (values, notifications, date)
+}
+
+// The bottom pane has one public data source. It never inherits a status popup's scope.
+fn view() -> Result<()> {
+    use crossterm::{event, terminal};
+    use std::os::unix::process::CommandExt;
+    use work_list::BarInput;
+
+    let style = load_view()?;
+    let started_image = env::current_exe()?.canonicalize()?;
+    let adapter = hud_adapter();
+    let python = home().join(string(&style["subagents"], "python_relative_path"));
+    let timeout = style["task"]["queue_timeout_seconds"].as_u64().unwrap_or(4).to_string();
+    let deadline = Duration::from_secs(style["task"]["adapter_timeout_seconds"].as_u64().unwrap_or(8));
+    let cache = env::var_os("VIBE_CACHE_DIR").map(PathBuf::from).unwrap_or(home().join(".cache/vibe"));
+    let mut inbox = ace_inbox::AceInbox::default();
+    let mut actions = actions::Actions::new(&style["actions"])?;
+    let mut screen = Screen::open()?;
+    let mut frame = ViewFrame::default();
+    let mut list = work_list::List::default();
+    let mut popup: Option<work_list::Popup> = None;
+    let mut task = json!({"state":"loading"});
+    let mut pending: Option<Receiver<Value>> = None;
+    let mut next_queue = Instant::now();
+    let mut next_metrics = Instant::now();
+    let mut footer = (Value::Null, String::new(), String::new());
+    let mut redraw = true;
+    loop {
+        if let Some(detail) = &popup {
+            let before = list.clone();
+            if !detail.sync(&mut list) { popup = None; }
+            redraw |= list != before;
+        } else if let Some(receiver) = &pending {
+            match receiver.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                reply => {
+                    task = reply.unwrap_or_else(|_| json!({"state":"failed"}));
+                    pending = None;
+                    redraw = true;
+                }
+            }
+        } else if Instant::now() >= next_queue {
+            let (send, receive) = mpsc::channel();
+            pending = Some(receive);
+            next_queue = Instant::now() + Duration::from_secs(20);
+            let (script, python, timeout) = (adapter.clone(), python.clone(), timeout.clone());
+            thread::spawn(move || {
+                let raw = run(python.to_str().unwrap_or_default(),
+                    &["-B", script.to_str().unwrap_or_default(), "--bar-queue", &timeout], deadline);
+                let _ = send.send(queue_display_snapshot(raw.as_deref().unwrap_or_default()));
+            });
+        }
+        if Instant::now() >= next_metrics {
+            footer = indicators(&cache, &mut inbox);
+            next_metrics = Instant::now() + Duration::from_secs(5);
+            redraw = true;
+        }
+        if redraw {
+            render_view(&mut io::stdout(), &mut frame, &footer.0, &footer.1, &footer.2, &style,
+                &task, (&actions, 0, None, None), ("", None), Some(&list))?;
+            redraw = false;
+        }
+        let wake = if pending.is_some() || popup.is_some() {
+            next_metrics.min(Instant::now() + Duration::from_millis(75))
+        } else { next_metrics.min(next_queue) };
+        if !event::poll(wake.saturating_duration_since(Instant::now()))? { continue; }
+        let input = event::read()?;
+        if matches!(input, event::Event::Resize(..)) { redraw = true; continue; }
+        if popup.is_some() { continue; }
+        match work_list::bar_input(&input) {
+            BarInput::Ignore => continue,
+            BarInput::Exit => return Ok(()),
+            BarInput::Move { up } => {
+                actions.message.clear();
+                work_list::move_bar(&task, &mut list, up, terminal::size()?.1);
+            }
+            BarInput::ResetEmpty => list.reset_empty(&task),
+            BarInput::Open => {
+                if let Some(pane) = view_pane() {
+                    match work_list::Popup::open(&pane, &task, &list) {
+                        Ok(opened) => { popup = opened; actions.message.clear(); }
+                        Err(_) => actions.message = "작업 상세 팝업 열기 실패".into(),
+                    }
+                }
+            }
+            BarInput::Refresh if pending.is_some() => actions.message = "조회 중 · 갱신 보류".into(),
+            BarInput::Refresh => match bar::refresh_command(&started_image) {
+                Ok(mut command) => {
+                    drop(screen);
+                    let _error = command.exec();
+                    screen = Screen::open()?;
+                    frame = ViewFrame::default();
+                    actions.message = "실행기 갱신 실패 · 기존 화면 유지".into();
+                }
+                Err(_) => actions.message = "새 독립 설치판 미확인 · 기존 화면 유지".into(),
+            },
+        }
+        redraw = true;
+    }
+}
+
+fn status_popup(args: &[String]) -> Result<()> {
     use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
     use crossterm::{event, terminal};
     let style = load_view()?;
     let mut actions = actions::Actions::new(&style["actions"])?;
-    let options = view_options(args)?;
-    // On macOS current_exe can retain the launch symlink. Resolve it before
-    // an installer changes that link, not when the user requests a refresh.
-    let started_image = env::current_exe()?.canonicalize()?;
+    let options = popup_options(args)?;
     let own_pane = view_pane();
     let scope_file = own_pane.as_deref().and_then(|pane| scope_path(pane).ok());
     let read_scope = || own_pane.as_deref().and_then(|pane|
@@ -2455,18 +2587,15 @@ fn view(args: &[String]) -> Result<()> {
     let mut names = names::NameRefresh::new();
     let mut names_open = false;
     let mut names_offset = 0;
-    let mut screen = Screen::open()?;
+    let _screen = Screen::open()?;
     let mut output = io::stdout();
     let mut frame = ViewFrame::default();
-    let mut work_list = work_list::List::default();
-    let mut popup: Option<work_list::Popup> = None;
     let cache = env::var_os("VIBE_CACHE_DIR")
         .map(PathBuf::from)
         .unwrap_or(home().join(".cache/vibe"));
     let mut ace_inbox = ace_inbox::AceInbox::default();
     loop {
         opted_in |= scope_file.as_ref().is_some_and(|path| path.exists());
-        let work_bar = opted_in && style["task"]["top_level_bar"] == true;
         let parent_pane = scope.as_ref().and_then(|scope| scope["parent_pane"].as_str().map(str::to_owned));
         names.poll(&style["names"], own_pane.as_deref(), parent_pane.as_deref());
         hide_confirmed(&mut task, &confirmed);
@@ -2485,32 +2614,17 @@ fn view(args: &[String]) -> Result<()> {
         task["subagent_summary"] = json!(subagents);
         if show_subagents { task["subagents"] = task["subagent_summary"].clone(); }
         if opted_in && scope.is_none() { task["reason"] = json!("저장된 scope/현재 TUI 검증 실패"); }
-        let values = metrics();
-        let notifications = dock(&cache);
-        let notifications = match (slack_mentions::latest_notice(), ace_inbox.notice(&cache)) {
-            (Some(slack), Some(ace)) => format!("{slack} · {ace} · {notifications}"),
-            (Some(slack), None) => format!("{slack} · {notifications}"),
-            (None, Some(ace)) => format!("{ace} · {notifications}"),
-            (None, None) if !notifications.starts_with("알림") => format!("알림 {notifications}"),
-            (None, None) => notifications,
-        };
-        let date = quick("date", &["+%Y-%m-%d %H:%M:%S"]).unwrap_or("시각 미확인".into());
+        let (values, notifications, date) = indicators(&cache, &mut ace_inbox);
         let notices = if actions.message.is_empty() { notifications.clone() }
             else { format!("{} · {notifications}", actions.message) };
         notification_offset = notification_offset.min(notices.chars().count().saturating_sub(1));
         let mut action_hits = render_view(&mut output, &mut frame, &values, &notices, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task),
             (&names::summary(&names.report), names_open.then_some((&names.report, &mut names_offset, names.refreshing()))),
-            work_bar.then_some(&work_list))?;
+            None)?;
         let mut rendered_size = terminal::size()?;
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            let updated = if let Some(detail) = popup.as_ref() {
-                let before = work_list.clone();
-                if !detail.sync(&mut work_list) { popup = None; }
-                before != work_list
-            } else {
-                queue.poll(scope.as_mut(), &style, &mut task)
-            };
+            let updated = queue.poll(scope.as_mut(), &style, &mut task);
             let names_updated = names.poll(&style["names"], own_pane.as_deref(), parent_pane.as_deref());
             let action_updated = actions.poll();
             let subagent_updated = match subagent_pending.as_ref().map(Receiver::try_recv) {
@@ -2530,8 +2644,6 @@ fn view(args: &[String]) -> Result<()> {
                 let live = read_scope();
                 next_check = Instant::now() + QUEUE_REFRESH_INTERVAL;
                 if queue.rebind(&mut scope, live, &mut task) {
-                    popup = None;
-                    work_list = work_list::List::default();
                     subagent_pending = None;
                     subagents = "서브 TUI 연결 미확인".into();
                     confirmed.clear();
@@ -2559,58 +2671,14 @@ fn view(args: &[String]) -> Result<()> {
                     else { format!("{} · {notifications}", actions.message) };
                 action_hits = render_view(&mut output, &mut frame, &values, &notice, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task),
                     (&names::summary(&names.report), names_open.then_some((&names.report, &mut names_offset, names.refreshing()))),
-                    work_bar.then_some(&work_list))?;
+                    None)?;
                 rendered_size = terminal::size()?;
             }
             let wait = deadline.min(next_check).saturating_duration_since(Instant::now());
             if event::poll(if scope.is_some() || actions.busy() { wait.min(Duration::from_millis(75)) } else { wait })? {
                 let was_open = task_open;
                 let input = event::read()?;
-                if work_bar {
-                    match work_list::bar_input(&input) {
-                        work_list::BarInput::Refresh if popup.is_none() && options.is_none() => {
-                            actions.message = if queue.pending.is_some() || subagent_pending.is_some()
-                                || names.refreshing() || actions.busy() {
-                                "조회 중 · 갱신 보류".into()
-                            } else {
-                                match bar::refresh_command(own_pane.as_deref(), &started_image) {
-                                    Ok(mut command) => {
-                                        use std::os::unix::process::CommandExt;
-                                        // Restore cooked mode before exec. Only failure returns here.
-                                        drop(screen);
-                                        let _error = command.exec();
-                                        screen = Screen::open()?;
-                                        frame = ViewFrame::default();
-                                        "실행기 갱신 실패 · 기존 화면 유지".into()
-                                    }
-                                    Err(_) => "새 설치판 또는 연결 미확인 · 기존 화면 유지".into(),
-                                }
-                            };
-                        }
-                        work_list::BarInput::Move { up } if popup.is_none() =>
-                            work_list::move_bar(&task, &mut work_list, up, terminal::size()?.1),
-                        work_list::BarInput::ResetEmpty if popup.is_none() => work_list.reset_empty(&task),
-                        work_list::BarInput::Open if popup.is_none() => {
-                            if let Some(pane) = own_pane.as_deref().filter(|_| scope.is_some() && scope == read_scope()) {
-                                match work_list::Popup::open(pane, &task, &work_list) {
-                                    Ok(opened) => { popup = opened; actions.message.clear(); }
-                                    Err(_) => actions.message = "작업 상세 팝업 열기 실패".into(),
-                                }
-                            }
-                        }
-                        work_list::BarInput::Exit if popup.is_none() => {
-                            if scope.is_some() && options.is_none() {
-                                if let Some(path) = &scope_file {
-                                    let _ = fs::remove_file(path);
-                                    let _ = fs::remove_file(path.with_extension("observation.json"));
-                                }
-                            }
-                            return Ok(());
-                        }
-                        work_list::BarInput::Ignore if !matches!(input, Event::Resize(..)) => continue,
-                        _ => {}
-                    }
-                } else { match input {
+                match input {
                     // T1: 이름 점검 상세. 열 때 즉시 한 번 다시 읽고, 이름·탭은 바꾸지 않는다.
                     Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Esc && names_open => {
                         names_open = false;
@@ -2732,7 +2800,7 @@ fn view(args: &[String]) -> Result<()> {
                         };
                     }
                     _ => (),
-                } }
+                }
                 if was_open && !task_open {
                     follow_queue_top = true;
                     task_offset = 0;
@@ -2742,7 +2810,7 @@ fn view(args: &[String]) -> Result<()> {
                     else { format!("{} · {notifications}", actions.message) };
                 action_hits = render_view(&mut output, &mut frame, &values, &notifications, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task),
                     (&names::summary(&names.report), names_open.then_some((&names.report, &mut names_offset, names.refreshing()))),
-                    work_bar.then_some(&work_list))?;
+                    None)?;
                 rendered_size = terminal::size()?;
             }
         }
@@ -2755,7 +2823,7 @@ fn main() {
         Some("config-check") => (|| -> Result<()> {
             let view = load_view()?;
             let bar = load_bar(&view)?;
-            println!("{}", json!({"bar_refresh":1,"heading":view["queue"]["heading"],"max_rows":view["queue"]["max_rows"],"target_content_rows":bar["target_content_rows"],"view_path":home().join(".config/herdr/view.json"),"bar_path":home().join(".config/herdr/bar.json")}));
+            println!("{}", json!({"bar_refresh":2,"heading":view["queue"]["heading"],"max_rows":view["queue"]["max_rows"],"target_content_rows":bar["target_content_rows"],"view_path":home().join(".config/herdr/view.json"),"bar_path":home().join(".config/herdr/bar.json")}));
             Ok(())
         })(),
         Some("status") => {
@@ -2767,13 +2835,14 @@ fn main() {
         Some("focus-alert") if args.len() == 2 => completion_alert::focus(&args[1]),
         Some("slack-mentions") => slack_mentions::poll(&args[1..]),
         Some("usage") => usage(),
-        Some("view") => match env::var_os(work_list::POPUP_SOCKET) {
+        Some("status-popup") => status_popup(&args[1..]),
+        Some("view") if args.len() == 1 => match env::var_os(work_list::POPUP_SOCKET) {
             Some(path) => work_list::popup(path.into()),
-            None => view(&args[1..]),
+            None => view(),
         },
         Some("bar") => bar::entry(&args[1..]),
         _ => Err(
-            "usage: vibe-herdr status [--sidebar-only] | notify [--test done|blocked] | slack-mentions <aside> <profile> <team> <user> <state> | usage | view"
+            "usage: vibe-herdr status [--sidebar-only] | notify [--test done|blocked] | slack-mentions <aside> <profile> <team> <user> <state> | usage | view | status-popup"
                 .into(),
         ),
     };

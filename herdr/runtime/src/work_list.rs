@@ -201,6 +201,7 @@ fn list_heading(width: usize) -> String { row(width, None, false) }
 
 fn empty_message(task: &Value) -> &str {
     if ready(task) { "표시할 최상위 작업 없음" }
+    else if task["state"] == "loading" { "작업 큐 조회 중" }
     else if task["state"] == "unconnected" { "작업 큐 연결 미확인" }
     else { "작업 큐 조회 실패" }
 }
@@ -288,8 +289,8 @@ impl Popup {
         listener.set_nonblocking(true)?;
         let packet = json!({"task": popup_snapshot(task), "list":list.packet()}).to_string();
         if packet.len() as u64 >= SNAPSHOT_LIMIT { return Err("작업 상세 스냅샷 크기 초과".into()); }
-        let snapshot = rpc("session.snapshot", json!({}))?;
-        let params = popup_params(pane, &snapshot["snapshot"], &path)
+        let own = rpc("pane.get", json!({"pane_id":pane}))?;
+        let params = popup_params(pane, &own["pane"], &path)
             .ok_or("하단 pane 포커스 미확인")?;
         rpc_timeout("plugin.pane.open", params, Duration::from_secs(1))?;
         let deadline = Instant::now() + Duration::from_millis(400);
@@ -308,7 +309,7 @@ impl Popup {
 
     fn connected(stream: UnixStream, packet: String) -> Result<Self> {
         // On macOS accept can inherit the listener's nonblocking mode.
-        // Only the worker waits for selection changes; Drop wakes it on scope loss.
+        // Only the worker waits for selection changes; Drop wakes it on HUD exit.
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(Duration::from_secs(1)))?;
         let (sender, selection) = mpsc::channel();
@@ -339,12 +340,10 @@ impl Popup {
     }
 }
 
-fn popup_params(pane: &str, snapshot: &Value, path: &Path) -> Option<Value> {
+fn popup_params(pane: &str, info: &Value, path: &Path) -> Option<Value> {
     // Herdr popups target the active pane and reject explicit split/tab targets.
-    let info = snapshot["panes"].as_array()?.iter().find(|p| p["pane_id"] == pane)?;
-    if snapshot["focused_pane_id"] != pane || info["focused"] != true || !info["agent"].is_null()
-        || info["workspace_id"].as_str()?.is_empty() || info["workspace_id"] != snapshot["focused_workspace_id"]
-        || info["tab_id"].as_str()?.is_empty() || info["tab_id"] != snapshot["focused_tab_id"] {
+    if info["pane_id"] != pane || info["focused"] != true || !info["agent"].is_null()
+        || info["workspace_id"].as_str()?.is_empty() || info["tab_id"].as_str()?.is_empty() {
         return None;
     }
     let mut env = json!({(POPUP_SOCKET):path});
@@ -569,7 +568,7 @@ pub fn popup(path: PathBuf) -> Result<()> {
     let mut list = List::decode(&packet["list"]).ok_or("작업 상세 선택 미확인")?;
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(Some(Duration::from_millis(200)))?;
-    // EOF revokes the frozen snapshot when the originating HUD loses scope or exits.
+    // EOF revokes the frozen snapshot when the originating HUD exits.
     let mut peer = stream.try_clone()?;
     let (sender, alive) = mpsc::channel::<()>();
     thread::spawn(move || { let _ = peer.read(&mut [0]); drop(sender); });
@@ -825,19 +824,18 @@ mod tests {
         assert!(matches!(bar_input(&key(KeyCode::Down)), BarInput::Move { up:false }));
         assert!(matches!(bar_input(&key(KeyCode::Char('t'))), BarInput::Ignore));
         assert!(matches!(bar_input(&key(KeyCode::Enter)), BarInput::Open));
-        let mut context = json!({"focused_pane_id":"hud","focused_workspace_id":"home","focused_tab_id":"main",
-            "panes":[{"pane_id":"hud","workspace_id":"home","tab_id":"main","focused":true}]});
+        let mut context = json!({"pane_id":"hud","workspace_id":"home","tab_id":"main","focused":true});
         let params = |s: &Value| popup_params("hud", s, Path::new("state"));
         let request = params(&context).unwrap();
         assert_eq!(request["placement"], "popup");
         assert!(request.get("target_pane_id").is_none() && request.get("workspace_id").is_none());
-        context["focused_pane_id"] = json!("other");
+        context["pane_id"] = json!("other");
         assert!(params(&context).is_none());
-        context["focused_pane_id"] = json!("hud");
-        context["panes"][0]["agent"] = json!("codex");
+        context["pane_id"] = json!("hud");
+        context["agent"] = json!("codex");
         assert!(params(&context).is_none());
-        context["panes"][0]["agent"] = Value::Null;
-        context["panes"][0]["focused"] = json!(false);
+        context["agent"] = Value::Null;
+        context["focused"] = json!(false);
         assert!(params(&context).is_none());
     }
 

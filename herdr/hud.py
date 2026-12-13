@@ -747,6 +747,26 @@ def current_task(scope):
         if (len(processes) != 1 or processes[0].get("cwd") != cwd
                 or not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir()):
             raise ScopeError("parent pane and Codex cwd do not match")
+    def check_scope():
+        if read_only:
+            if bound_parent(scope) != context:
+                raise ScopeError("TUI parent changed during public queue read")
+        else:
+            recheck_parent(scope, context)
+
+    identity = [] if read_only or harness != "codex" else ["--tool", harness, "--conversation-id", native]
+    result = read_queue(scope, cwd, identity, check_scope, check_failure=not read_only)
+    if read_only and result.get("state") == "observed":
+        result["parent_unbound"] = True
+    return result
+
+
+def bar_queue(timeout):
+    """Public snapshot without a conversation or dashboard context."""
+    return read_queue({"queue_timeout_seconds": timeout, "defer_task_results": True}, str(Path.home()), [])
+
+
+def read_queue(scope, cwd, identity_args, check_scope=None, *, check_failure=False):
     for name in ("vibe-agent-workspace", "vibe-request-queue"):
         cli = shutil.which(name) or shutil.which(str(Path.home() / ".local/bin" / name))
         if cli:
@@ -762,7 +782,6 @@ def current_task(scope):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("queue observation deadline")
-        identity_args = [] if (read_only or harness != "codex") else ["--tool", harness, "--conversation-id", native]
         result = subprocess.run([cli, action, *map(str, args), *identity_args, "--json"], cwd=cwd,
                                 capture_output=True, check=True, timeout=remaining)
         if len(result.stdout) > 1048576:
@@ -777,30 +796,23 @@ def current_task(scope):
         if isinstance(error, subprocess.CalledProcessError) and not re.search(
                 r"\bdatabase (?:table )?is (?:locked|busy)\b", stderr_text, re.IGNORECASE):
             raise
-        if not read_only:
-            recheck_parent(scope, context)
+        if check_failure:
+            check_scope()
         scope["_phase"] = "queue_list"
         return {"state": "transient_failure", "view": "unified", "read_only": True, "binding": None,
                 "error_type": type(error).__name__}
     if not isinstance(listed, dict):
         raise ValueError("queue envelope unavailable; legacy fallback disabled")
-    def check_scope():
-        if read_only:
-            if bound_parent(scope) != context:
-                raise ScopeError("TUI parent changed during public queue read")
-        else:
-            recheck_parent(scope, context)
-
-    check_scope()
+    if check_scope:
+        check_scope()
     # The public CLI prints the HTTP envelope's result after a successful call.
     envelope = {"ok": True, "result": listed} if "api_version" in listed else listed
     result = queue_projection(envelope, top_level_bar=scope.get("defer_task_results") is True)
     result["queue_api"].update(source_cli=cli, operation="queue-list")
     if scope.get("defer_task_results") is not True:
         attach_task_results(result, min(2.0, max(0.0, deadline - time.monotonic())))
-    check_scope()
-    if read_only:
-        result["parent_unbound"] = True
+    if check_scope:
+        check_scope()
     return result
 
 
@@ -1007,7 +1019,13 @@ def observation_receipt(scope, result, error_type=None, error_module=None):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--sidebar":
+    if len(sys.argv) == 3 and sys.argv[1] == "--bar-queue":
+        try:
+            result = bar_queue(sys.argv[2])
+        except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError):
+            result = {"state": "failed", "view": "unified", "read_only": True}
+        print(json.dumps(result, ensure_ascii=False))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--sidebar":
         try:
             refresh_sidebar(json.loads(sys.argv[2]))
         except (OSError, ValueError, KeyError, TypeError):
