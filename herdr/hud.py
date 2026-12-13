@@ -42,6 +42,10 @@ def rpc(method, **params):
         return response["result"]
 
 
+class MissingProducer(ValueError):
+    """No dashboard hook is registered. Ambiguous registrations remain errors."""
+
+
 def dashboard_script():
     configured = os.environ.get("VIBE_DASHBOARD_HUD_SCRIPT")
     if configured:
@@ -50,7 +54,10 @@ def dashboard_script():
         # Locate the installed producer from the user's actual hook registration.
         # This discovers code, never a conversation from cwd/title/recency.
         settings = Path.home() / ".codex/hooks.json"
-        hooks = json.loads(settings.read_text()).get("hooks", {})
+        try:
+            hooks = json.loads(settings.read_text()).get("hooks", {})
+        except FileNotFoundError as exc:
+            raise MissingProducer("HUD producer not installed") from exc
         scripts = set()
         for groups in hooks.values():
             for group in groups:
@@ -58,10 +65,40 @@ def dashboard_script():
                     for word in shlex.split(hook.get("command", "")):
                         if Path(word).name in ("vibe-dashboard-hook.sh", "vibe-dashboard-hook.py"):
                             scripts.add(Path(word).expanduser().resolve().with_name("hud_state.py"))
+        if not scripts:
+            raise MissingProducer("HUD producer not installed")
         if len(scripts) != 1:
             raise ValueError("HUD producer not uniquely installed")
         script = scripts.pop()
     return script
+
+
+def dashboard_port():
+    try:
+        script = dashboard_script()
+    except MissingProducer:
+        # Read only the explicit local HTTP port. Never import an unregistered
+        # producer, guess a default or use the storage endpoint.
+        import stat
+        import tomllib
+
+        port = os.environ.get("VIBE_DASHBOARD_PORT")
+        if port:
+            port = int(port)
+        else:
+            path = Path(os.environ.get("VIBE_DASHBOARD_CONFIG") or
+                        Path.home() / ".config/vibe-dashboard/config.toml").expanduser()
+            with path.open("rb") as handle:
+                meta = os.fstat(handle.fileno())
+                if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+                    raise ValueError("unsafe dashboard config")
+                port = tomllib.load(handle).get("port")
+        if type(port) is not int or not 0 < port < 65536:
+            raise ValueError("invalid dashboard HTTP port")
+        return port
+    sys.path.insert(0, str(script.resolve().parents[1]))
+    from vibe_dashboard.config import load
+    return load()["port"]
 
 
 def dashboard():
@@ -472,10 +509,7 @@ def subagents(scope):
     base = scope.get("api_url") or os.environ.get("VIBE_SUBAGENTS_API_URL", "")
     if not base:
         scope["_phase"] = "dashboard_config"
-        # Locate the registered producer without loading legacy HUD/storage state.
-        sys.path.insert(0, str(dashboard_script().resolve().parents[1]))
-        from vibe_dashboard.config import load
-        base = f"http://127.0.0.1:{load()['port']}"
+        base = f"http://127.0.0.1:{dashboard_port()}"
     url = urllib.parse.urlsplit(base)
     # Lifecycle data is private; never follow redirects or send it off-host.
     if (url.scheme != "http" or url.hostname not in ("127.0.0.1", "localhost", "::1")

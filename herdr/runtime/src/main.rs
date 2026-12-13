@@ -742,6 +742,10 @@ fn scope_path(pane: &str) -> Result<PathBuf> {
 }
 
 fn subagent_scope(parent_id: &str, pane_id: &str, api_url: &str) -> Result<Value> {
+    scope_for_image(parent_id, pane_id, api_url, &env::current_exe()?.canonicalize()?)
+}
+
+fn scope_for_image(parent_id: &str, pane_id: &str, api_url: &str, executable: &Path) -> Result<Value> {
     let socket = PathBuf::from(env::var("HERDR_SOCKET_PATH")?);
     let generation = fs::metadata(&socket)?.ino();
     let parent = rpc_timeout("pane.get", json!({"pane_id":parent_id}), Duration::from_millis(500))?["pane"].clone();
@@ -773,7 +777,6 @@ fn subagent_scope(parent_id: &str, pane_id: &str, api_url: &str) -> Result<Value
     if parent_stamp.is_empty() { return Err("parent Codex process ended".into()); }
     let view_info = rpc_timeout("pane.process_info", json!({"pane_id":pane_id}), Duration::from_millis(500))?;
     let view_processes = view_info["process_info"]["foreground_processes"].as_array().ok_or("missing TUI processes")?;
-    let executable = env::current_exe()?.canonicalize()?;
     let view_pids = view_processes.iter().filter(|process| {
         let Some(argv) = process["argv"].as_array() else { return false; };
         let Some(first) = argv.first().and_then(Value::as_str) else { return false; };
@@ -2427,6 +2430,9 @@ fn view(args: &[String]) -> Result<()> {
     let style = load_view()?;
     let mut actions = actions::Actions::new(&style["actions"])?;
     let options = view_options(args)?;
+    // On macOS current_exe can retain the launch symlink. Resolve it before
+    // an installer changes that link, not when the user requests a refresh.
+    let started_image = env::current_exe()?.canonicalize()?;
     let own_pane = view_pane();
     let scope_file = own_pane.as_deref().and_then(|pane| scope_path(pane).ok());
     let read_scope = || own_pane.as_deref().and_then(|pane|
@@ -2449,7 +2455,7 @@ fn view(args: &[String]) -> Result<()> {
     let mut names = names::NameRefresh::new();
     let mut names_open = false;
     let mut names_offset = 0;
-    let _screen = Screen::open()?;
+    let mut screen = Screen::open()?;
     let mut output = io::stdout();
     let mut frame = ViewFrame::default();
     let mut work_list = work_list::List::default();
@@ -2562,6 +2568,25 @@ fn view(args: &[String]) -> Result<()> {
                 let input = event::read()?;
                 if work_bar {
                     match work_list::bar_input(&input) {
+                        work_list::BarInput::Refresh if popup.is_none() && options.is_none() => {
+                            actions.message = if queue.pending.is_some() || subagent_pending.is_some()
+                                || names.refreshing() || actions.busy() {
+                                "조회 중 · 갱신 보류".into()
+                            } else {
+                                match bar::refresh_command(own_pane.as_deref(), &started_image) {
+                                    Ok(mut command) => {
+                                        use std::os::unix::process::CommandExt;
+                                        // Restore cooked mode before exec. Only failure returns here.
+                                        drop(screen);
+                                        let _error = command.exec();
+                                        screen = Screen::open()?;
+                                        frame = ViewFrame::default();
+                                        "실행기 갱신 실패 · 기존 화면 유지".into()
+                                    }
+                                    Err(_) => "새 설치판 또는 연결 미확인 · 기존 화면 유지".into(),
+                                }
+                            };
+                        }
                         work_list::BarInput::Move { up } if popup.is_none() =>
                             work_list::move_bar(&task, &mut work_list, up, terminal::size()?.1),
                         work_list::BarInput::ResetEmpty if popup.is_none() => work_list.reset_empty(&task),
@@ -2730,7 +2755,7 @@ fn main() {
         Some("config-check") => (|| -> Result<()> {
             let view = load_view()?;
             let bar = load_bar(&view)?;
-            println!("{}", json!({"heading":view["queue"]["heading"],"max_rows":view["queue"]["max_rows"],"target_content_rows":bar["target_content_rows"],"view_path":home().join(".config/herdr/view.json"),"bar_path":home().join(".config/herdr/bar.json")}));
+            println!("{}", json!({"bar_refresh":1,"heading":view["queue"]["heading"],"max_rows":view["queue"]["max_rows"],"target_content_rows":bar["target_content_rows"],"view_path":home().join(".config/herdr/view.json"),"bar_path":home().join(".config/herdr/bar.json")}));
             Ok(())
         })(),
         Some("status") => {

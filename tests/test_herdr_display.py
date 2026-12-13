@@ -20,6 +20,47 @@ import hud
 import status
 
 
+class DashboardPortTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name)
+        self.hooks = self.home / ".codex/hooks.json"
+        self.config = self.home / ".config/vibe-dashboard/config.toml"
+        for file in (self.hooks, self.config):
+            file.parent.mkdir(parents=True)
+        self.hooks.write_text('{"hooks":{}}')
+        self.config.write_text("port = 19876")
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}, clear=True))
+
+    def test_no_hook_uses_only_explicit_port_without_importing_producer(self):
+        with self.assertRaises(hud.MissingProducer):
+            hud.dashboard_script()
+        self.assertEqual(hud.dashboard_port(), 19876)
+        self.hooks.unlink()
+        os.environ["VIBE_DASHBOARD_PORT"] = "19877"
+        self.assertEqual(hud.dashboard_port(), 19877)
+        del os.environ["VIBE_DASHBOARD_PORT"]
+        os.environ["VIBE_DASHBOARD_CONFIG"] = str(self.home / "other.toml")
+        (self.home / "other.toml").write_text("port = 19878")
+        self.assertEqual(hud.dashboard_port(), 19878)
+
+    def test_ambiguous_hooks_unsafe_file_and_invalid_ports_fail_closed(self):
+        hooks = [{"command": f"/{key}/vibe-dashboard-hook.sh"} for key in ("a", "b")]
+        self.hooks.write_text(json.dumps({"hooks": {"Stop": [{"hooks": hooks}]}}))
+        with self.assertRaisesRegex(ValueError, "not uniquely"):
+            hud.dashboard_port()
+        self.hooks.write_text("{}")
+        for raw in ("port=true", "port=0", "port=65536", "[storage]\nendpoint='http://localhost:19876'"):
+            self.config.write_text(raw)
+            with self.assertRaises(ValueError):
+                hud.dashboard_port()
+        self.config.write_text("port=19876")
+        self.config.chmod(0o666)
+        with self.assertRaisesRegex(ValueError, "unsafe"):
+            hud.dashboard_port()
+
+
 class SidebarTests(unittest.TestCase):
     def test_SCN_01_second_line_only_shows_working_task_without_identity_fallback(self):
         # Given: the same native task title across actual lifecycle states.

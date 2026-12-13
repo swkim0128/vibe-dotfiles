@@ -5,12 +5,91 @@ use serde_json::{json, Value};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn call(method: &str, params: Value) -> Result<Value> {
     rpc_timeout(method, params, Duration::from_secs(5))
+}
+
+// Only the running bar may request an in-place refresh. No pane mutation RPCs.
+fn installed_image(home: &Path, current: &Path) -> Result<PathBuf> {
+    let link = home.join(".config/herdr/vibe-herdr");
+    let image = link.canonicalize()?;
+    let root = home.join(".local/share/herdr/custom").canonicalize()?;
+    let bundle = image.parent().ok_or("missing bundle")?;
+    if bundle.parent() != Some(root.as_path()) || image.file_name() != link.file_name()
+        || image == current {
+        return Err("no different installed bar".into());
+    }
+    let owner = home.metadata()?.uid();
+    let hud = bundle.join("hud.py");
+    for path in [root.as_path(), bundle, &image, &hud] {
+        let meta = path.symlink_metadata()?;
+        if meta.uid() != owner || meta.mode() & 0o022 != 0 || meta.is_symlink() {
+            return Err("untrusted bar bundle".into());
+        }
+    }
+    if !image.is_file() || !hud.is_file() || image.metadata()?.mode() & 0o100 == 0 {
+        return Err("incomplete bar bundle".into());
+    }
+    Ok(image)
+}
+
+pub(super) fn refresh_command(pane: Option<&str>, current: &Path) -> Result<std::process::Command> {
+    let pane = pane.ok_or("missing bar pane")?;
+    let path = scope_path(pane)?;
+    let saved = super::saved_scope(&path)?;
+    let home = super::home();
+    let link = home.join(".config/herdr/vibe-herdr");
+    if saved["view_pid"] != std::process::id() || saved["view_pane"] != pane
+        || env::args_os().next().as_deref() != Some(link.as_os_str())
+        || env::var_os("VIBE_HERDR_HUD_ADAPTER").is_some() {
+        return Err("not this installed view".into());
+    }
+    let image = installed_image(&home, current)?;
+    let check = super::run(image.to_str().ok_or("invalid bar path")?,
+        &["config-check"], Duration::from_secs(2))?;
+    // The launch symlink now resolves to the candidate, while this PID is still
+    // running the old image. Never renew a stale binding during a refresh.
+    let live = super::scope_for_image(&string(&saved,"parent_pane"), pane,
+        &string(&saved,"api_url"), &image)?;
+    if serde_json::from_str::<Value>(&check)?["bar_refresh"] != 1 || live != saved
+        || super::saved_scope(&path)? != saved || installed_image(&home, current)? != image {
+        return Err("bar version or binding changed".into());
+    }
+    let mut command = std::process::Command::new(link);
+    command.arg("view");
+    Ok(command)
+}
+
+#[test]
+fn refresh_accepts_only_a_different_complete_private_bundle() {
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let home = env::temp_dir().join(format!("herdr-refresh-{}", std::process::id()));
+    fs::create_dir(&home).unwrap();
+    let link = home.join(".config/herdr/vibe-herdr");
+    let dir = home.join(".local/share/herdr/custom/release");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    let image = dir.join("vibe-herdr");
+    let hud = dir.join("hud.py");
+    let current = env::current_exe().unwrap();
+    fs::write(&image, b"fixture").unwrap();
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&image, &link).unwrap();
+    assert!(installed_image(&home, &current).is_err());
+    fs::write(&hud, b"").unwrap();
+    assert_eq!(installed_image(&home, &current).unwrap(), image.canonicalize().unwrap());
+    assert!(installed_image(&home, &image.canonicalize().unwrap()).is_err());
+    fs::set_permissions(&hud, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(installed_image(&home, &current).is_err());
+    fs::remove_file(&hud).unwrap();
+    symlink(&image, &hud).unwrap();
+    assert!(installed_image(&home, &current).is_err());
+    fs::remove_dir_all(home).unwrap();
 }
 
 fn without(node: &Value, bar: &str) -> Option<Value> {

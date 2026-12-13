@@ -56,7 +56,7 @@ impl List {
         if self.filter != 0 && self.selected.is_none() {
             format!("{filter} · f 전체 보기")
         } else {
-            format!("{filter} · ↓ j/ㅓ · ↑ k/ㅏ · Enter 상세 · ▶ 선택")
+            format!("{filter} · ↓ j/ㅓ · ↑ k/ㅏ · Enter 상세 · ▶ 선택 · Ctrl+r 설치판 갱신")
         }
     }
 
@@ -224,7 +224,7 @@ pub fn render_bar(output: &mut [Vec<u8>], width: u16, task: &Value, list: &List)
     Ok(())
 }
 
-pub enum BarInput { Ignore, Move { up: bool }, Open, Exit, ResetEmpty }
+pub enum BarInput { Ignore, Move { up: bool }, Open, Exit, ResetEmpty, Refresh }
 
 // Only normalize committed keys in these two lists, never prefix bindings or text input.
 fn list_key(event: &Event) -> Option<KeyCode> {
@@ -239,6 +239,10 @@ fn list_key(event: &Event) -> Option<KeyCode> {
 }
 
 pub fn bar_input(event: &Event) -> BarInput {
+    if matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press
+        && key.modifiers == event::KeyModifiers::CONTROL && key.code == KeyCode::Char('r')) {
+        return BarInput::Refresh;
+    }
     match list_key(event) {
         Some(KeyCode::Up) => BarInput::Move { up: true },
         Some(KeyCode::Down) => BarInput::Move { up: false },
@@ -795,6 +799,21 @@ mod tests {
             assert!(matches!(bar_input(&Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))), BarInput::Ignore));
         }
         assert_eq!(list_key(&Event::Paste("jkㅓㅏ".into())), None);
+    }
+
+    #[test]
+    fn refresh_requires_a_single_control_r_press_in_the_bar() {
+        let mut key = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(matches!(bar_input(&Event::Key(key)), BarInput::Refresh));
+        assert_eq!(list_key(&Event::Key(key)), None);
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            key.kind = kind;
+            assert!(matches!(bar_input(&Event::Key(key)), BarInput::Ignore));
+        }
+        for modifiers in [KeyModifiers::NONE, KeyModifiers::ALT, KeyModifiers::CONTROL | KeyModifiers::SHIFT] {
+            let event = Event::Key(KeyEvent::new(KeyCode::Char('r'), modifiers));
+            assert!(matches!(bar_input(&event), BarInput::Ignore));
+        }
     }
 
     #[test]

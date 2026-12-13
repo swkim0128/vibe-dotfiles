@@ -253,7 +253,11 @@ Go To의 한글 이동 후보는 `herdr/patches/goto-hangul.patch`에 보관한�
 
 `view` 명령은 Herdr가 제공하는 해당 pane 문맥 안에서 실행하며, `HERDR_PANE_ID` 또는 `HERDR_PLUGIN_CONTEXT_JSON.pane_id`가 없으면 연결 미확인으로 남는다. Herdr 서버 handoff로 socket 세대가 바뀌면 이전 scope는 무효이므로 공식 부모 참조를 확인한 뒤 `--relaunch`로 명시적으로 다시 연결한다.
 
-API 주소는 `--api-url <URL>` > `VIBE_SUBAGENTS_API_URL` > 기존 등록 producer 경로에서 불러온 `config.load()['port']` 순으로 정한다. 설정만 읽으며 legacy HUD 모듈이나 저장소의 `configure()`는 호출하지 않는다. 마지막 경로는 `VIBE_DASHBOARD_CONFIG`·`VIBE_DASHBOARD_PORT`와 기존 설정 파일을 따른다. 주소는 loopback HTTP만 허용하며 proxy·redirect를 사용하지 않는다. 저장소 API 주소 `storage.endpoint`를 dashboard API로 사용하지 않는다. adapter의 Python은 `view.json`의 `python_relative_path`로 기존 mise shim을 사용한다. GUI가 물려준 시스템 Python 3.9에는 설정 로드에 필요한 `tomllib`이 없어 조회가 실패하므로 로그인 셸의 PATH에 의존하지 않는다.
+이 기능을 지원하는 하단 목록에 직접 `Ctrl+r`을 보내면 해당 프로세스가 설치된 새 실행기로 `exec`한다. 탭·패널·PID·터미널과 부모 연결을 유지하며 포커스를 바꾸지 않는다. 목록 선택과 스크롤은 초기화된다. 자동 갱신은 없다.
+
+대상은 `~/.config/herdr/vibe-herdr view`로 시작한 하단이다. 기존 연결 기록과 현재 부모·하단 식별자가 일치해야 한다. 새 설치 링크는 사용자 소유의 `~/.local/share/herdr/custom/<판본>/` 안에 전용 `hud.py`와 함께 있는 실행기를 가리켜야 한다. 팝업이 열렸거나 조회 중이면 갱신하지 않는다. 지원 이전 판본은 이 키를 처리하지 못하므로 다음 정상 시작부터 사용할 수 있다.
+
+API 주소는 `--api-url <URL>` > `VIBE_SUBAGENTS_API_URL` > 기존 등록 producer 경로에서 불러온 `config.load()['port']` 순으로 정한다. 설정만 읽으며 legacy HUD 모듈이나 저장소의 `configure()`는 호출하지 않는다. 마지막 경로는 `VIBE_DASHBOARD_CONFIG`·`VIBE_DASHBOARD_PORT`와 기존 설정 파일을 따른다. 훅 등록이 없을 때는 환경변수의 포트 또는 사용자 소유 설정 파일(기본 `~/.config/vibe-dashboard/config.toml`)의 최상위 `port`만 읽는다. 등록이 모호하거나 설정 파일에 그룹·기타 쓰기 권한이 있으면 중단한다. 주소는 loopback HTTP만 허용하며 proxy·redirect를 사용하지 않는다. 저장소 API 주소 `storage.endpoint`를 dashboard API로 사용하지 않는다. adapter의 Python은 `view.json`의 `python_relative_path`로 기존 mise shim을 사용한다. GUI가 물려준 시스템 Python 3.9에는 설정 로드에 필요한 `tomllib`이 없어 조회가 실패하므로 로그인 셸의 PATH에 의존하지 않는다.
 
 새 bar에는 socket 옆 `*.vibe-subagents-<socket-inode>-<pane-id>.json` 파일을 `0600`·덮어쓰기 금지로 만든다. 파일에는 대상 TUI와 부모 pane·terminal·PID·부모 프로세스 시작 시각·공식 session 참조를 고정하며 토큰·요청 원문을 넣지 않는다. TUI는 본인 pane·프로세스에 해당하는 파일만 읽고, socket 세대나 어느 식별자라도 바뀌면 연결을 거부한다. 정상적인 q/Esc 종료 시 본인이 읽은 파일을 지운다. 강제 종료 뒤 파일이 남아도 다른 TUI PID나 새 socket에는 재사용하지 않는다. 남은 파일을 자동 청소하거나 다른 TUI에 배포하지 않는다.
 
