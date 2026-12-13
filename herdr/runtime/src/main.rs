@@ -182,7 +182,8 @@ fn load_bar(view: &Value) -> Result<Value> {
 fn test_view() -> Value { serde_json::from_str(include_str!("../view.json")).unwrap() }
 
 fn plain(value: &str, width: usize) -> String {
-    let re = Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|#\[[^]]*\]|\p{C}").unwrap();
+    static CLEAN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = CLEAN.get_or_init(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|#\[[^]]*\]|\p{C}").unwrap());
     let clean = re.replace_all(value, "");
     let mut result = String::new();
     let mut size = 0;
@@ -2387,6 +2388,13 @@ fn render_view(
                 write!(output, "{buttons}")?;
                 action_hits.extend(hits);
             }
+        }
+    }
+    if work_list.is_some() && height >= 3 && env::var_os("NO_COLOR").is_some() {
+        // The two shared footer rows also use SGR. Keep cursor positioning intact.
+        let sgr = regex::bytes::Regex::new(r"\x1b\[[0-9;]*m")?;
+        for row in rows.iter_mut().rev().take(2) {
+            *row = sgr.replace_all(row, &b""[..]).into_owned();
         }
     }
     frame.paint(output, width, rows)?;

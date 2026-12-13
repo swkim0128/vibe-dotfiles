@@ -642,6 +642,26 @@ class CompanyQueueProjectionTests(unittest.TestCase):
 
 
 class UnifiedQueueProjectionTests(unittest.TestCase):
+    def test_bar_keeps_original_stage_and_server_order_in_one_read(self):
+        stages = ["intake", "requirements", "plan", "test_design", "implement", "verify", "report"]
+        workflow = {"definition_id": "common-workflow", "version": 1, "execution_binding": False,
+                    "stages": [{"id": key, "label": key} for key in stages]}
+        items = [{"id": key, "classification": "work", "business_workflow": workflow,
+                  "business_current_stage": {"id": "requirements"}, "execution_status": "queued",
+                  "manual_priority": "first" if key == 39 else None, "urgent": key == 20, "important": key == 1}
+                 for key in (39, 20, 1)]
+        payload = {"api_version": "queue/v1", "api_ready": True, "scope": "queue",
+                   "items": items, "ordering": {"mode": "tree"}}
+        with patch.object(hud, "bound_parent", return_value={"state": "parent_unbound"}), \
+                patch.object(hud.shutil, "which", return_value="vibe-agent-workspace"), \
+                patch.object(hud.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(payload))) as cli:
+            rows = hud.current_task({"defer_task_results": True})["records"]
+        self.assertEqual(cli.call_count, 1)
+        self.assertEqual([row["id"] for row in rows], [39, 20, 1])
+        self.assertEqual(rows[0]["business_workflow"], workflow)
+        self.assertEqual(rows[0]["business_current_stage"], {"id": "requirements"})
+        self.assertEqual(rows[0]["execution_status"], "queued")
+
     def test_P0_A_old_scope_cannot_publish_after_parent_change(self):
         with tempfile.TemporaryDirectory() as directory:
             socket = Path(directory) / "mock.sock"

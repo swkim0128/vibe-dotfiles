@@ -594,7 +594,7 @@ def queue_stage_display(workflow, current, completed_ids):
     return flow, current
 
 
-def queue_projection(envelope, *, company_compat=False):
+def queue_projection(envelope, *, company_compat=False, top_level_bar=False):
     """Project one server-ordered queue without inferring business metadata."""
     api_version = COMPANY_QUEUE_API_VERSION if company_compat else QUEUE_API_VERSION
     scope = "company" if company_compat else "queue"
@@ -664,9 +664,11 @@ def queue_projection(envelope, *, company_compat=False):
             raise ValueError("company stage statuses contract unavailable")
         completed_ids = {entry["id"] for entry in stage_statuses if isinstance(entry, dict)
                          and isinstance(entry.get("id"), str) and entry.get("status") == "completed"}
-        record["workflow_flow"], current = queue_stage_display(item.get("business_workflow"),
-                                                              record["business_current_stage"], completed_ids)
-        record["business_current_stage"] = current
+        current = record["business_current_stage"]
+        if not top_level_bar:
+            record["workflow_flow"], current = queue_stage_display(item.get("business_workflow"),
+                                                                  current, completed_ids)
+            record["business_current_stage"] = current
         if not company_compat:
             record["stage"] = current.get("id") if isinstance(current, dict) else None
         record["importance_label"] = "중요" if item.get("important") is True else "비중요" if item.get("important") is False else ""
@@ -758,7 +760,7 @@ def current_task(scope):
     check_scope()
     # The public CLI prints the HTTP envelope's result after a successful call.
     envelope = {"ok": True, "result": listed} if "api_version" in listed else listed
-    result = queue_projection(envelope)
+    result = queue_projection(envelope, top_level_bar=scope.get("defer_task_results") is True)
     result["queue_api"].update(source_cli=cli, operation="queue-list")
     if scope.get("defer_task_results") is not True:
         attach_task_results(result, min(2.0, max(0.0, deadline - time.monotonic())))
