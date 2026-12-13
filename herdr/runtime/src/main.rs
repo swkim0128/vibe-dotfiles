@@ -23,6 +23,7 @@ mod slack_mentions;
 mod ace_inbox;
 mod completion_alert;
 mod names;
+mod work_list;
 
 fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String> {
     let mut child = Command::new(program)
@@ -169,7 +170,11 @@ fn load_bar(view: &Value) -> Result<Value> {
         || !config["ratio_limits"]["max"].as_f64().is_some_and(|ratio| ratio > config["ratio_limits"]["min"].as_f64().unwrap_or(1.0) && ratio < 1.0) {
         return Err("bar.json: 기존 split/down 배치·높이·비율 설정을 확인하세요".into());
     }
-    config["target_content_rows"] = json!(view["queue"]["max_rows"].as_u64().ok_or("view max_rows 없음")? + 4);
+    config["target_content_rows"] = if view["task"]["top_level_bar"] == true {
+        json!(6)
+    } else {
+        json!(view["queue"]["max_rows"].as_u64().ok_or("view max_rows 없음")? + 4)
+    };
     Ok(config)
 }
 
@@ -901,6 +906,9 @@ fn task_observation(scope: Option<&mut Value>, style: &Value) -> Value {
         return json!({"state":"unconnected","reason":"현재 TUI scope 아님"});
     }
     scope["queue_timeout_seconds"] = style["task"]["queue_timeout_seconds"].clone();
+    if style["task"]["top_level_bar"] == true {
+        scope["defer_task_results"] = json!(true);
+    }
     let script = hud_adapter();
     let python = home().join(string(&style["subagents"], "python_relative_path"));
     let raw = (|| -> Result<String> {
@@ -990,7 +998,9 @@ impl QueueRefresh {
             scope["queue_default_definition"] = self.default_definition.clone();
             let style = style.clone();
             self.pending = Some(receive);
-            self.next = Instant::now() + QUEUE_REFRESH_INTERVAL;
+            self.next = Instant::now() + if style["task"]["top_level_bar"] == true {
+                Duration::from_secs(20)
+            } else { QUEUE_REFRESH_INTERVAL };
             thread::spawn(move || {
                 let _ = send.send(task_observation(Some(&mut scope), &style));
             });
@@ -2216,6 +2226,7 @@ fn render_view(
     task: &Value,
     interaction: (&actions::Actions, usize, Option<(&Value, &mut usize)>, Option<i64>),
     names_view: (&str, Option<(&Value, &mut usize, bool)>),
+    work_list: Option<&work_list::List>,
 ) -> Result<Vec<actions::Hit>> {
     use crossterm::{cursor, queue, terminal};
     let (actions, notification_offset, task_detail, selected) = interaction;
@@ -2229,7 +2240,9 @@ fn render_view(
     if height >= 3 {
         let columns = usize::from(width);
         let body_height = height - 2;
-        if let Some((report, offset, refreshing)) = names_detail {
+        if let Some(list) = work_list {
+            work_list::render_bar(&mut rows[..usize::from(body_height)], width, task, list)?;
+        } else if let Some((report, offset, refreshing)) = names_detail {
             names::overlay(&mut rows, width, body_height, report, offset, refreshing)?;
         } else if let Some((task, offset)) = task_detail {
             task_overlay(&mut rows, width, body_height, task, offset, selected, style)?;
@@ -2258,14 +2271,21 @@ fn render_view(
         } else { write!(output, "\x1b[{}m{}\x1b[0m", string(style, "notifications"), plain(notifications, columns))?; }
         let row = height - 1;
         let output = &mut rows[usize::from(row)];
-        write!(output, "\x1b[36m{}\x1b[0m", plain(TASK_DETAIL_BUTTON, columns))?;
-        let action_start = (unicode_width::UnicodeWidthStr::width(TASK_DETAIL_BUTTON) + 1) as u16;
-        let (_, buttons, hits) = actions.bar(width, row, Some(action_start));
-        if !buttons.is_empty() {
-            queue!(output, cursor::MoveToColumn(hits.first().map(|hit| hit.start).unwrap_or(0)))?;
-            write!(output, "{buttons}")?;
-            action_hits.extend(hits);
+        if let Some(list) = work_list {
+            let hint = if actions.message.is_empty() { list.hint() } else { actions.message.clone() };
+            write!(output, "\x1b[36m{}\x1b[0m", plain(&hint, columns))?;
+        } else {
+            write!(output, "\x1b[36m{}\x1b[0m", plain(TASK_DETAIL_BUTTON, columns))?;
+            let action_start = (unicode_width::UnicodeWidthStr::width(TASK_DETAIL_BUTTON) + 1) as u16;
+            let (_, buttons, hits) = actions.bar(width, row, Some(action_start));
+            if !buttons.is_empty() {
+                queue!(output, cursor::MoveToColumn(hits.first().map(|hit| hit.start).unwrap_or(0)))?;
+                write!(output, "{buttons}")?;
+                action_hits.extend(hits);
+            }
         }
+    } else if let Some(list) = work_list {
+        work_list::render_bar(&mut rows, width, task, list)?;
     } else if let Some((report, offset, refreshing)) = names_detail {
         names::overlay(&mut rows, width, height, report, offset, refreshing)?;
     } else if let Some((task, offset)) = task_detail {
@@ -2373,9 +2393,29 @@ fn render_view(
     Ok(action_hits)
 }
 
+struct Screen;
+
+impl Screen {
+    fn open() -> Result<Self> {
+        use crossterm::{cursor, event::EnableMouseCapture, execute, terminal};
+        terminal::enable_raw_mode()?;
+        let screen = Self;
+        execute!(io::stdout(), terminal::EnterAlternateScreen, cursor::Hide, EnableMouseCapture)?;
+        Ok(screen)
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        use crossterm::{cursor, event::DisableMouseCapture, execute, terminal};
+        let _ = terminal::disable_raw_mode();
+        let _ = execute!(io::stdout(), DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
+    }
+}
+
 fn view(args: &[String]) -> Result<()> {
-    use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
-    use crossterm::{cursor, event, execute, terminal};
+    use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
+    use crossterm::{event, terminal};
     let style = load_view()?;
     let mut actions = actions::Actions::new(&style["actions"])?;
     let options = view_options(args)?;
@@ -2401,24 +2441,18 @@ fn view(args: &[String]) -> Result<()> {
     let mut names = names::NameRefresh::new();
     let mut names_open = false;
     let mut names_offset = 0;
-    struct Screen;
-    impl Drop for Screen {
-        fn drop(&mut self) {
-            let _ = terminal::disable_raw_mode();
-            let _ = execute!(io::stdout(), DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
-        }
-    }
-    terminal::enable_raw_mode()?;
-    let _screen = Screen;
+    let _screen = Screen::open()?;
     let mut output = io::stdout();
     let mut frame = ViewFrame::default();
-    execute!(output, terminal::EnterAlternateScreen, cursor::Hide, EnableMouseCapture)?;
+    let mut work_list = work_list::List::default();
+    let mut popup: Option<work_list::Popup> = None;
     let cache = env::var_os("VIBE_CACHE_DIR")
         .map(PathBuf::from)
         .unwrap_or(home().join(".cache/vibe"));
     let mut ace_inbox = ace_inbox::AceInbox::default();
     loop {
         opted_in |= scope_file.as_ref().is_some_and(|path| path.exists());
+        let work_bar = opted_in && style["task"]["top_level_bar"] == true;
         let parent_pane = scope.as_ref().and_then(|scope| scope["parent_pane"].as_str().map(str::to_owned));
         names.poll(&style["names"], own_pane.as_deref(), parent_pane.as_deref());
         hide_confirmed(&mut task, &confirmed);
@@ -2451,11 +2485,18 @@ fn view(args: &[String]) -> Result<()> {
             else { format!("{} · {notifications}", actions.message) };
         notification_offset = notification_offset.min(notices.chars().count().saturating_sub(1));
         let mut action_hits = render_view(&mut output, &mut frame, &values, &notices, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task),
-            (&names::summary(&names.report), names_open.then_some((&names.report, &mut names_offset, names.refreshing()))))?;
+            (&names::summary(&names.report), names_open.then_some((&names.report, &mut names_offset, names.refreshing()))),
+            work_bar.then_some(&work_list))?;
         let mut rendered_size = terminal::size()?;
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            let updated = queue.poll(scope.as_mut(), &style, &mut task);
+            let updated = if let Some(detail) = popup.as_ref() {
+                let before = work_list.clone();
+                if !detail.sync(&mut work_list) { popup = None; }
+                before != work_list
+            } else {
+                queue.poll(scope.as_mut(), &style, &mut task)
+            };
             let names_updated = names.poll(&style["names"], own_pane.as_deref(), parent_pane.as_deref());
             let action_updated = actions.poll();
             let subagent_updated = match subagent_pending.as_ref().map(Receiver::try_recv) {
@@ -2475,6 +2516,8 @@ fn view(args: &[String]) -> Result<()> {
                 let live = read_scope();
                 next_check = Instant::now() + QUEUE_REFRESH_INTERVAL;
                 if queue.rebind(&mut scope, live, &mut task) {
+                    popup = None;
+                    work_list = work_list::List::default();
                     subagent_pending = None;
                     subagents = "서브 TUI 연결 미확인".into();
                     confirmed.clear();
@@ -2501,13 +2544,40 @@ fn view(args: &[String]) -> Result<()> {
                 let notice = if actions.message.is_empty() { notifications.clone() }
                     else { format!("{} · {notifications}", actions.message) };
                 action_hits = render_view(&mut output, &mut frame, &values, &notice, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task),
-                    (&names::summary(&names.report), names_open.then_some((&names.report, &mut names_offset, names.refreshing()))))?;
+                    (&names::summary(&names.report), names_open.then_some((&names.report, &mut names_offset, names.refreshing()))),
+                    work_bar.then_some(&work_list))?;
                 rendered_size = terminal::size()?;
             }
             let wait = deadline.min(next_check).saturating_duration_since(Instant::now());
             if event::poll(if scope.is_some() || actions.busy() { wait.min(Duration::from_millis(75)) } else { wait })? {
                 let was_open = task_open;
-                match event::read()? {
+                let input = event::read()?;
+                if work_bar {
+                    match work_list::bar_input(&input) {
+                        work_list::BarInput::Move { up } if popup.is_none() =>
+                            work_list::move_bar(&task, &mut work_list, up, terminal::size()?.1),
+                        work_list::BarInput::ResetEmpty if popup.is_none() => work_list.reset_empty(&task),
+                        work_list::BarInput::Open if popup.is_none() => {
+                            if let Some(pane) = own_pane.as_deref().filter(|_| scope.is_some() && scope == read_scope()) {
+                                match work_list::Popup::open(pane, &task, &work_list) {
+                                    Ok(opened) => { popup = opened; actions.message.clear(); }
+                                    Err(_) => actions.message = "작업 상세 팝업 열기 실패".into(),
+                                }
+                            }
+                        }
+                        work_list::BarInput::Exit if popup.is_none() => {
+                            if scope.is_some() && options.is_none() {
+                                if let Some(path) = &scope_file {
+                                    let _ = fs::remove_file(path);
+                                    let _ = fs::remove_file(path.with_extension("observation.json"));
+                                }
+                            }
+                            return Ok(());
+                        }
+                        work_list::BarInput::Ignore if !matches!(input, Event::Resize(..)) => continue,
+                        _ => {}
+                    }
+                } else { match input {
                     // T1: 이름 점검 상세. 열 때 즉시 한 번 다시 읽고, 이름·탭은 바꾸지 않는다.
                     Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Esc && names_open => {
                         names_open = false;
@@ -2629,7 +2699,7 @@ fn view(args: &[String]) -> Result<()> {
                         };
                     }
                     _ => (),
-                }
+                } }
                 if was_open && !task_open {
                     follow_queue_top = true;
                     task_offset = 0;
@@ -2638,7 +2708,8 @@ fn view(args: &[String]) -> Result<()> {
                 let notifications = if actions.message.is_empty() { notifications.clone() }
                     else { format!("{} · {notifications}", actions.message) };
                 action_hits = render_view(&mut output, &mut frame, &values, &notifications, &date, &style, &task, (&actions, notification_offset, task_open.then_some((&task, &mut task_offset)), selected_task),
-                    (&names::summary(&names.report), names_open.then_some((&names.report, &mut names_offset, names.refreshing()))))?;
+                    (&names::summary(&names.report), names_open.then_some((&names.report, &mut names_offset, names.refreshing()))),
+                    work_bar.then_some(&work_list))?;
                 rendered_size = terminal::size()?;
             }
         }
@@ -2663,7 +2734,10 @@ fn main() {
         Some("focus-alert") if args.len() == 2 => completion_alert::focus(&args[1]),
         Some("slack-mentions") => slack_mentions::poll(&args[1..]),
         Some("usage") => usage(),
-        Some("view") => view(&args[1..]),
+        Some("view") => match env::var_os(work_list::POPUP_SOCKET) {
+            Some(path) => work_list::popup(path.into()),
+            None => view(&args[1..]),
+        },
         Some("bar") => bar::entry(&args[1..]),
         _ => Err(
             "usage: vibe-herdr status [--sidebar-only] | notify [--test done|blocked] | slack-mentions <aside> <profile> <team> <user> <state> | usage | view"

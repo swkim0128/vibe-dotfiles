@@ -760,7 +760,8 @@ def current_task(scope):
     envelope = {"ok": True, "result": listed} if "api_version" in listed else listed
     result = queue_projection(envelope)
     result["queue_api"].update(source_cli=cli, operation="queue-list")
-    attach_task_results(result, min(2.0, max(0.0, deadline - time.monotonic())))
+    if scope.get("defer_task_results") is not True:
+        attach_task_results(result, min(2.0, max(0.0, deadline - time.monotonic())))
     check_scope()
     if read_only:
         result["parent_unbound"] = True

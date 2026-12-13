@@ -42,6 +42,7 @@
     ]
   },
   "task": {
+    "top_level_bar": true,
     "queue_timeout_seconds": 4,
     "adapter_timeout_seconds": 8,
     "stale_seconds": 60
