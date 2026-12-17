@@ -13,8 +13,13 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthStr;
 
+mod notes;
+
 pub const POPUP_SOCKET: &str = "VIBE_HERDR_WORK_LIST_SOCKET";
 const SNAPSHOT_LIMIT: u64 = 1_048_576;
+const BAR_TASK_ROWS: usize = 6;
+const BAR_FIXED_ROWS: usize = 3; // Header, summary and shortcuts.
+pub(super) const BAR_CONTENT_ROWS: usize = BAR_TASK_ROWS + BAR_FIXED_ROWS;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct List {
@@ -37,13 +42,40 @@ fn ready(task: &Value) -> bool {
         && task["stale"] != true && task["queue_api"]["synthetic"] != true
 }
 
-fn roots(task: &Value, filter: usize) -> Vec<&Value> {
-    if !ready(task) { return Vec::new(); }
-    records(task).filter(|record| record["parent_queue_id"].is_null()
+fn is_root(record: &Value) -> bool {
+    record["parent_queue_id"].is_null()
         && record["parent_link"]["parent_queue_id"].is_null()
         && record["source_parent_queue_id"].is_null()
         && record["source"]["kind"] != "subtask"
+        && record["display_parent_hidden"] != true
+        && record["display_parent_queue_id"].is_null()
+        && !record["display_depth"].as_u64().is_some_and(|depth| depth > 0)
+}
+
+fn roots(task: &Value, filter: usize) -> Vec<&Value> {
+    if !ready(task) { return Vec::new(); }
+    records(task).filter(|record| is_root(record)
         && FILTERS[filter].1.is_none_or(|class| record["classification"] == class)).collect()
+}
+
+// A display ancestor can be hidden or promoted. Only actual edges identify children.
+fn direct_parent(row: &Value) -> Option<i64> {
+    let link = &row["parent_link"];
+    if !link["child_queue_id"].is_null() && link["child_queue_id"] != row["id"] { return None; }
+    let mut parent = None;
+    for field in [&row["parent_queue_id"], &link["parent_queue_id"], &row["source_parent_queue_id"]] {
+        if field.is_null() { continue; }
+        let key = field.as_i64()?;
+        if id(row) == Some(key) || parent.is_some_and(|old| old != key) { return None; }
+        parent = Some(key);
+    }
+    parent
+}
+
+fn children_of<'a>(task: &'a Value, root: &Value) -> Vec<&'a Value> {
+    let Some(key) = id(root) else { return Vec::new(); };
+    records(task).filter(|row| direct_parent(row) == Some(key)
+        && row["classification"] == root["classification"]).collect()
 }
 
 fn id(record: &Value) -> Option<i64> { record["id"].as_i64() }
@@ -207,7 +239,8 @@ fn empty_message(task: &Value) -> &str {
 }
 
 pub fn render_bar(output: &mut [Vec<u8>], width: u16, task: &Value, list: &List) -> Result<()> {
-    let (width, height) = (usize::from(width), output.len().min(4));
+    // The caller already reserved both footer lines.
+    let (width, height) = (usize::from(width), output.len().min(1 + BAR_TASK_ROWS));
     if height == 0 { return Ok(()); }
     let rows = roots(task, list.filter);
     output[0] = if height == 1 && rows.is_empty() {
@@ -218,7 +251,9 @@ pub fn render_bar(output: &mut [Vec<u8>], width: u16, task: &Value, list: &List)
     if height > 1 && rows.is_empty() {
         output[1] = plain(empty_message(task), width).into_bytes();
     }
-    let top = list.visible_top(&rows, height.saturating_sub(1));
+    let capacity = height - 1;
+    // A taller pane or a shorter queue can leave a partial page at the old offset.
+    let top = list.visible_top(&rows, capacity).min(rows.len().saturating_sub(capacity));
     for (output, record) in output[1..height].iter_mut().zip(rows.into_iter().skip(top)) {
         *output = list_row(record, width, list.selected == id(record)).into_bytes();
     }
@@ -256,7 +291,8 @@ pub fn bar_input(event: &Event) -> BarInput {
 
 pub fn move_bar(task: &Value, list: &mut List, up: bool, height: u16) {
     let rows = roots(task, list.filter);
-    list.move_selection(&rows, up, usize::from(height.saturating_sub(3).min(3)));
+    let capacity = usize::from(height).saturating_sub(BAR_FIXED_ROWS).min(BAR_TASK_ROWS);
+    list.move_selection(&rows, up, capacity);
 }
 
 struct SocketDir(PathBuf);
@@ -374,7 +410,12 @@ fn workflow(record: &Value) -> Option<Value> {
     let version = definition["version"].as_u64().filter(|v| *v > 0)?;
     let stages = definition["stages"].as_array().filter(|s| !s.is_empty())?;
     let current = if business {
-        &record["business_current_stage"]["id"]
+        let stage = &record["business_current_stage"];
+        if !matches_definition(stage, name, version)
+            || (!stage["evidence"]["request_id"].is_null() && stage["evidence"]["request_id"] != record["id"]) {
+            return None;
+        }
+        &stage["id"]
     } else {
         if execution["definition_id"] != name || execution["definition_version"] != version {
             return None;
@@ -384,35 +425,83 @@ fn workflow(record: &Value) -> Option<Value> {
     let mut ids = std::collections::HashSet::new();
     let mut tokens = Vec::new();
     let mut focus = None;
+    let mut current_label = String::new();
+    let mut current_status = None;
     for (index, stage) in stages.iter().enumerate() {
         let key = nonempty(&stage["id"])?;
         if !ids.insert(key) { return None; }
         let label = nonempty(&stage["label"]).unwrap_or(key);
         let active = current == key;
-        if active { focus = Some(index); }
+        if active {
+            focus = Some(index);
+            current_label = format!("{label} {}/{}", index + 1, stages.len());
+            if business {
+                let stage = &record["business_current_stage"];
+                if stage["current_position"].as_u64().is_some_and(|n| n != (index + 1) as u64)
+                    || stage["total_stages"].as_u64().is_some_and(|n| n != stages.len() as u64) {
+                    return None;
+                }
+                current_status = nonempty(&stage["state"]);
+            }
+        }
         let confirmed = if business {
             let mut matches = record["business_stage_statuses"].as_array().into_iter().flatten()
                 .filter(|entry| entry["id"] == key);
-            matches.next().is_some_and(|entry| entry["status"] == "completed"
-                && entry["derived_from_current_position"] != true
-                && (entry["definition_id"].is_null() || entry["definition_id"] == name)
-                && (entry["definition_version"].is_null() || entry["definition_version"] == version))
-                && matches.next().is_none()
+            let entry = matches.next();
+            let unique = matches.next().is_none();
+            if active && (!unique || entry.is_some_and(|e| !matches_definition(e, name, version))) {
+                return None;
+            }
+            let state = entry.filter(|e| unique && matches_definition(e, name, version)
+                && e["derived_from_current_position"] != true).and_then(|e| nonempty(&e["status"]));
+            if active { current_status = state.or(current_status); }
+            state == Some("completed")
         } else {
             execution["completed_stages"].as_array().is_some_and(|done| done.contains(&stage["id"]))
         };
+        if active && confirmed { current_status = Some("completed"); }
         let mark = match (active, confirmed) {
             (true, true) => "▶✓", (true, false) => "▶", (false, true) => "✓", _ => "?",
         };
         tokens.push(format!("{mark} {}", plain(label, usize::MAX)));
     }
     let kind = if business { "업무" } else { "실행" };
-    Some(json!({"name":format!("{kind} 정의  {name} v{version}"), "tokens":tokens, "focus":focus}))
+    let stage = if focus.is_none() {
+        if nonempty(current).is_some() { "정의 불일치".to_owned() } else { "현재 단계 미확인".to_owned() }
+    } else {
+        let state = match current_status {
+            Some("completed") => "완료", Some("in_progress" | "running") => "진행 중",
+            Some("queued" | "pending") => "대기", Some("failed") => "실패",
+            Some(value) => value, None => "상태 미확인",
+        };
+        format!("{current_label} · {state}")
+    };
+    let when = if business { &record["business_current_stage"]["evidence"]["recorded_at"] }
+        else { &execution["updated_at"] };
+    Some(json!({"name":format!("{kind} 정의  {name} v{version}"), "tokens":tokens, "focus":focus,
+        "stage":stage, "recorded_at":when}))
+}
+
+fn matches_definition(value: &Value, name: &str, version: u64) -> bool {
+    (value["definition_id"].is_null() || value["definition_id"] == name)
+        && (value["definition_version"].is_null() || value["definition_version"] == version)
+}
+
+fn projected_flow(record: &Value) -> Value {
+    if let Some(flow) = workflow(record) { return flow; }
+    let request = &record["request_data"];
+    let business = !record["business_workflow"].is_null();
+    let definition = if business { &record["business_workflow"] } else { &request["definition"] };
+    let Some(name) = nonempty(&definition["definition_id"]) else { return Value::Null; };
+    let Some(version) = definition["version"].as_u64().filter(|n| *n > 0) else { return Value::Null; };
+    let stage = if !business && request["execution"].is_null() { "현재 단계 미확인" }
+        else { "정의 불일치" };
+    json!({"name":format!("{name} v{version}"), "stage":stage})
 }
 
 fn flow_line(flow: &Value, width: usize) -> String {
     let Some(stages) = flow["tokens"].as_array().filter(|s| !s.is_empty()) else {
-        return plain("단계 정의 미확인", width);
+        return plain(nonempty(&flow["stage"]).unwrap_or("단계 정의 미확인"), width);
     };
     let labels = stages.iter().filter_map(Value::as_str).collect::<Vec<_>>();
     let Some(center) = flow["focus"].as_u64().map(|i| i as usize).filter(|i| *i < labels.len()) else {
@@ -449,98 +538,252 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn child_lines(lines: &mut Vec<String>, children: &[&Value], width: usize) {
-    let number = children.iter().map(|r| r["id"].to_string().len()+1).max().unwrap_or(0).max(4);
-    let state = children.iter().map(|r| status(r).width()).max().unwrap_or(0).max(4);
-    if children.len() < 2 || width < number + state + 14 {
-        for item in children {
-            lines.extend(wrap(&format!("#{} {} · {}", item["id"], caption(item), status(item)), width));
-        }
-        return;
-    }
-    let title = width - number - state - 6;
-    let mut append = |id: &str, label: &str, text: &str| {
-        for (i, fragment) in wrap(text, title).iter().enumerate() {
-            let (id, label) = if i == 0 { (id, label) } else { ("", "") };
-            lines.push(format!("{} │ {} │ {fragment}", cell(id, number), cell(label, state)));
-        }
-    };
-    append("번호", "상태", "제목");
-    for item in children { append(&format!("#{}", item["id"]), status(item), caption(item)); }
-}
-
-fn detail_lines(task: &Value, selected: Option<i64>, width: usize, results: Option<&Value>) -> Vec<String> {
-    if selected.is_none() || width < 2 { return Vec::new(); }
-    let Some(record) = records(task).find(|row| id(row) == selected) else { return Vec::new(); };
-    let mut lines = wrap(&format!("#{} {}", record["id"], caption(record)), width);
-    let execution = match nonempty(&record["execution_status"]) {
+fn execution_label(record: &Value) -> &str {
+    match nonempty(&record["execution_status"]) {
         Some("queued") => "대기", Some("running") => "실행 중", Some("done") => "완료",
         Some("failed") => "실패", Some("cancelled") => "취소", Some(s) => s, None => "미확인",
+    }
+}
+
+fn result_for<'a>(results: Option<&'a Value>, row: &Value) -> Option<&'a Value> {
+    let key = id(row)?;
+    results?.get(key.to_string())?.as_array()?.iter().find(|item|
+        item["queue_id"].is_null() || item["queue_id"] == key)
+}
+
+// Results use Unix nanoseconds. Queue evidence can have an unzoned calendar time.
+// Retain that ambiguity instead of silently treating a local time as UTC.
+fn timestamp(value: &Value) -> Option<(i128, bool)> {
+    const NS: i128 = 1_000_000_000;
+    if let Some(n) = value.as_u64().or_else(|| value.as_str()?.parse::<u64>().ok()) {
+        let factor = match n.to_string().len() {
+            10 => NS, 13 => 1_000_000, 16 => 1_000, 19 => 1, _ => return None,
+        };
+        return Some((i128::from(n) * factor, true));
+    }
+    static ISO: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let parts = ISO.get_or_init(|| regex::Regex::new(
+        r"^([0-9]{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)?$"
+    ).unwrap()).captures(value.as_str()?)?;
+    let number = |i: usize| parts.get(i)?.as_str().parse::<i128>().ok();
+    let (year, month, day) = (number(1)?, number(2)?, number(3)?);
+    let (hour, minute, second) = (number(4)?, number(5)?, number(6)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let months = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if year < 1970 || !(1..=12).contains(&month) || day == 0 || day > months[month as usize - 1]
+        || hour >= 24 || minute >= 60 || second >= 60 { return None; }
+    let leap_days = |y: i128| y / 4 - y / 100 + y / 400;
+    let days = (year - 1970) * 365 + leap_days(year - 1) - leap_days(1969)
+        + months[..month as usize - 1].iter().sum::<i128>() + day - 1;
+    let fraction = parts.get(7).map(|v| v.as_str()).unwrap_or("");
+    let ns = format!("{fraction:0<9}").parse::<i128>().ok()?;
+    let zone = parts.get(8).map(|v| v.as_str());
+    let offset = match zone {
+        None | Some("Z") => 0,
+        Some(z) => {
+            let h = z.get(1..3)?.parse::<i128>().ok()?;
+            let m = z.get(4..6)?.parse::<i128>().ok()?;
+            if h > 14 || m >= 60 { return None; }
+            (h * 60 + m) * if z.starts_with('-') { -60 } else { 60 }
+        }
     };
-    let state = format!("{} · 업무 상태 {} · 실행 상태 {execution}", class_name(record), status(record));
+    Some((((days * 24 + hour) * 3600 + minute * 60 + second - offset) * NS + ns, zone.is_some()))
+}
+
+fn freshness(row: &Value, latest: Option<&Value>) -> &'static str {
+    let unknown = "단계 최신성 미확인";
+    let Some((stage, zoned)) = timestamp(&row["flow"]["recorded_at"]) else { return unknown; };
+    let Some(result) = latest else { return unknown; };
+    let newest = [&result["created_at"], &result["revised_at"]].into_iter()
+        .filter_map(timestamp).max();
+    let Some((when, result_zoned)) = newest else { return unknown; };
+    let uncertainty = if zoned == result_zoned { 0 } else { 14 * 3600 * 1_000_000_000_i128 };
+    if when > stage + uncertainty { "단계 최신성 미확인 · 후속 결과 있음" }
+    else if when > stage - uncertainty { unknown }
+    else { "단계 기록 기준" }
+}
+
+fn child_lines(lines: &mut Vec<String>, children: &[&Value], width: usize, results: Option<&Value>) {
+    let headers = ["번호", "제목", "업무 상태", "정의·판본", "현재 단계", "실행 상태", "최신성"];
+    let number = children.iter().map(|r| r["id"].to_string().len()+1).max().unwrap_or(0).max(4);
+    let fixed = number + 9 + 9 + 6 * 3;
+    let table = width >= fixed + 40;
+    let available = width.saturating_sub(fixed);
+    let quarter = available / 4;
+    let sizes = [number, available - quarter * 3, 9, quarter, quarter, 9, quarter];
+    let append = |lines: &mut Vec<String>, values: [&str; 7]| {
+        let cells = std::array::from_fn::<_, 7, _>(|i| wrap(values[i], sizes[i]));
+        for row in 0..cells.iter().map(Vec::len).max().unwrap_or(0) {
+            lines.push((0..7).map(|i| cell(cells[i].get(row).map_or("", String::as_str), sizes[i]))
+                .collect::<Vec<_>>().join(" │ "));
+        }
+    };
+    if table { append(lines, headers); }
+    for item in children {
+        let key = format!("#{}", item["id"]);
+        let fields = [key.as_str(), caption(item), status(item),
+            nonempty(&item["flow"]["name"]).unwrap_or("단계 정의 미확인"),
+            nonempty(&item["flow"]["stage"]).unwrap_or("현재 단계 미확인"),
+            execution_label(item), freshness(item, result_for(results, item))];
+        if table { append(lines, fields); continue; }
+        // Keep all seven fields on narrow terminals, even for a single child.
+        lines.extend(wrap(&format!("{} {}", fields[0], fields[1]), width));
+        let separator = if width >= 35 { " │ " } else { " · " };
+        lines.extend(wrap(&format!("업무 상태 {}{separator}실행 상태 {}", fields[2], fields[5]), width));
+        lines.extend(wrap(&format!("{} · {}", fields[3], fields[4]), width));
+        lines.extend(wrap(fields[6], width));
+    }
+}
+
+fn normalized(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn issue_id(text: &str) -> Option<String> {
+    static KEY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| regex::Regex::new(r"(?i)\b[a-z][a-z0-9_]*-[0-9]+\b|#[0-9]+\b").unwrap())
+        .find(text).map(|m| m.as_str().to_ascii_uppercase())
+}
+
+fn detail(task: &Value, record: &Value, width: usize, results: Option<&Value>, note: &notes::Note) -> Vec<String> {
+    if width < 2 { return Vec::new(); }
+    let mut lines = wrap(&format!("#{} {}", record["id"], caption(record)), width);
+    let state = format!("{} · 업무 상태 {} · 실행 상태 {}", class_name(record), status(record), execution_label(record));
     lines.extend(wrap(&state, width).iter().map(|s| styled(s, state_color(record), "1")));
-    if let Some(name) = nonempty(&record["flow"]["name"]) { lines.extend(wrap(name, width)); }
+    let result = result_for(results, record);
+    if let Some(name) = nonempty(&record["flow"]["name"]) {
+        let stage = nonempty(&record["flow"]["stage"]).unwrap_or("현재 단계 미확인");
+        lines.extend(wrap(&format!("{name} · {stage}"), width));
+    }
+    lines.extend(wrap(freshness(record, result), width));
     for (key, label) in [("phase","실행 단계"), ("received_at","접수"), ("updated_at","수정")] {
         if let Some(text) = nonempty(&record[key]) { lines.extend(wrap(&format!("{label}  {text}"), width)); }
     }
-    if let Some(source) = nonempty(&record["source"]["key"]).or_else(|| nonempty(&record["source"]["identifier"])) {
-        lines.extend(wrap(&format!("연관  {source}"), width));
+    if let Some(notice) = note.notice { lines.extend(wrap(notice, width)); }
+    if let (Some(note_state), Some(queue_state)) = (note.status.as_deref(), nonempty(&record["business_status"])) {
+        let code = match note_state {
+            "대기" => "queued", "진행 중" => "in_progress", "확인 대기" => "confirmation_wait",
+            "조건 대기" => "condition_wait", "보류" => "on_hold", "완료" => "done", "취소" => "cancelled",
+            other => other,
+        };
+        if matches!(code, "queued" | "in_progress" | "confirmation_wait" | "condition_wait" | "on_hold" | "done" | "cancelled")
+            && code != queue_state {
+            lines.extend(wrap("노트 상태 불일치 · 큐 상태 유지", width));
+        }
     }
+    let source = nonempty(&record["source"]["key"]).or_else(|| nonempty(&record["source"]["identifier"]));
     let report = &record["user_report"];
-    let result = results.and_then(|items| nonempty(&items[record["id"].to_string()][0]["summary"]));
-    let mut seen = std::collections::HashSet::from([caption(record).trim().to_owned()]);
-    let mut section = |label: &str, value: Option<&str>| {
-        if let Some(text) = value.filter(|text| seen.insert(text.trim().to_owned())) {
-            lines.push("─".repeat(width));
-            lines.extend(wrap(label, width).iter().map(|s| styled(s, "1;36", "1")));
-            lines.extend(wrap(text, width));
+    let goal = nonempty(&record["goal"]);
+    let criteria = nonempty(&record["completion_criteria"]);
+    let next = nonempty(&report["next_action"]);
+    let mut seen = std::collections::HashSet::from([normalized(caption(record))]);
+    let mut issues = std::collections::HashSet::new();
+    let mut main = Vec::new();
+    let mut recent = Vec::new();
+    let mut links = Vec::new();
+    // Reserve queue text first, regardless of where its section is displayed.
+    let mut add = |group: &mut Vec<(&'static str, String)>, label: &'static str, text: &str| {
+        let key = normalized(text);
+        if key.is_empty() || !seen.insert(key) { return false; }
+        if label == "이슈" && issue_id(text).is_some_and(|id| !issues.insert(id)) { return false; }
+        group.push((label, text.to_owned()));
+        true
+    };
+    if let Some(value) = source { add(&mut links, "이슈", value); }
+    for (label, value) in [("목표", goal), ("완료 조건", criteria),
+        ("상세", nonempty(&report["current_description"])), ("단계 근거", nonempty(&record["reason"])),
+        ("다음 행동", next)] {
+        if let Some(value) = value { add(&mut main, label, value); }
+    }
+    for (label, value) in [("진행", nonempty(&report["user_reported_current_progress"])),
+        ("결과", result.and_then(|v| nonempty(&v["summary"]))), ("기록 결과", nonempty(&record["result"]))] {
+        if let Some(value) = value { add(&mut recent, label, value); }
+    }
+    for (i, value) in note.overview.iter().enumerate() {
+        add(&mut main, if goal.is_none() && i == 0 { "목표" } else { "개요" }, value);
+    }
+    let mut needs_next = next.is_none();
+    for value in &note.todo {
+        if add(&mut main, if needs_next { "다음 행동" } else { "열린 TODO" }, value) { needs_next = false; }
+    }
+    for value in &note.checks {
+        add(&mut main, if criteria.is_none() { "완료 조건 · 확인 항목" } else { "확인 항목" }, value);
+    }
+    let mut count = 0;
+    for value in &note.history {
+        if add(&mut recent, "최근 진행", value) { count += 1; }
+        if count == 3 { break; }
+    }
+    for value in &note.issues { add(&mut links, "이슈", value); }
+    let sections = |lines: &mut Vec<String>, entries: Vec<(&str, String)>| {
+        let mut previous = "";
+        for (label, text) in entries {
+            if label != previous {
+                lines.push("─".repeat(width));
+                lines.extend(wrap(label, width).iter().map(|s| styled(s, "1;36", "1")));
+                previous = label;
+            }
+            lines.extend(wrap(&text, width));
         }
     };
-    section("목표", nonempty(&record["goal"]));
-    section("완료 조건", nonempty(&record["completion_criteria"]));
-    section("상세", nonempty(&report["current_description"]));
-    section("진행", nonempty(&report["user_reported_current_progress"]));
-    section("단계 근거", nonempty(&record["reason"]));
-    section("결과", result);
-    section("기록 결과", nonempty(&record["result"]));
-    section("다음 행동", nonempty(&report["next_action"]));
-    let children = records(task).filter(|row| {
-        row["parent_queue_id"].as_i64().or_else(|| row["parent_link"]["parent_queue_id"].as_i64())
-            .or_else(|| row["source_parent_queue_id"].as_i64()) == selected
-    }).collect::<Vec<_>>();
+    sections(&mut lines, main);
+    let children = children_of(task, record);
     if !children.is_empty() {
         lines.push("─".repeat(width));
         lines.extend(wrap("하위 작업", width));
-        child_lines(&mut lines, &children, width);
+        child_lines(&mut lines, &children, width, results);
     }
+    sections(&mut lines, recent);
+    sections(&mut lines, links);
     lines
+}
+
+#[cfg(test)]
+fn detail_lines(task: &Value, selected: Option<i64>, width: usize, results: Option<&Value>) -> Vec<String> {
+    roots(task, 0).into_iter().find(|row| id(row) == selected)
+        .map(|row| detail(task, row, width, results, &notes::Note::default())).unwrap_or_default()
 }
 
 fn popup_snapshot(task: &Value) -> Value {
     let rows = records(task).map(|record| json!({
         "id": record["id"], "classification": record["classification"], "text": record["text"],
         "business_status": record["business_status"], "business_status_label": record["business_status_label"],
-        "flow": workflow(record), "reason":record["business_current_stage"]["reason"].as_str(),
+        "flow": projected_flow(record), "reason":record["business_current_stage"]["reason"].as_str(),
         "execution_status":record["execution_status"], "phase":record["phase"],
         "received_at":record["received_at"], "updated_at":record["updated_at"],
         "parent_queue_id": record["parent_queue_id"],
         "source_parent_queue_id": record["source_parent_queue_id"],
-        "parent_link": {"parent_queue_id": record["parent_link"]["parent_queue_id"]},
+        "parent_link": {"parent_queue_id": record["parent_link"]["parent_queue_id"],
+            "child_queue_id":record["parent_link"]["child_queue_id"]},
+        "display_parent_queue_id": record["display_parent_queue_id"],
+        "display_parent_hidden": record["display_parent_hidden"], "display_depth":record["display_depth"],
+        "note_path": if is_root(record) { record["request_data"]["note_path"].as_str() } else { None },
         "source": {"kind": record["source"]["kind"], "key":record["source"]["key"],
             "identifier":record["source"]["identifier"]},
-        "goal": record["goal"].as_str(), "completion_criteria":record["completion_criteria"].as_str(),
+        "goal": nonempty(&record["goal"]).or_else(|| nonempty(&record["request_data"]["goal"])),
+        "completion_criteria":nonempty(&record["completion_criteria"])
+            .or_else(|| nonempty(&record["request_data"]["completion_criteria"])),
         "result":record["result"].as_str(),
         "user_report": {
             "current_description": record["user_report"]["current_description"],
             "user_reported_current_progress":record["user_report"]["user_reported_current_progress"],
-            "next_action": record["user_report"]["next_action"],
+            "next_action": nonempty(&record["user_report"]["next_action"])
+                .or_else(|| nonempty(&record["next_action"]))
+                .or_else(|| nonempty(&record["request_data"]["next_action"])),
         },
     })).collect::<Vec<_>>();
     json!({"state":task["state"], "queue_api":task["queue_api"], "records":rows})
 }
 
 fn lookup_results(task: &Value) -> Receiver<Option<Value>> {
-    let ids = roots(task, 0).into_iter().filter_map(id).map(|id| id.to_string()).collect::<Vec<_>>();
+    // One read per popup, including direct children for stage freshness.
+    let roots = roots(task, 0);
+    let classes = roots.iter().filter_map(|row| Some((id(row)?, &row["classification"])))
+        .collect::<std::collections::HashMap<_, _>>();
+    let children = records(task).filter(|row| direct_parent(row)
+        .and_then(|key| classes.get(&key)).is_some_and(|class| **class == row["classification"]));
+    let ids = roots.iter().copied().chain(children)
+        .filter_map(id).map(|id| id.to_string()).collect::<Vec<_>>();
     let cli = task["queue_api"]["source_cli"].as_str().filter(|path| Path::new(path).is_absolute())
         .map(str::to_owned);
     let (sender, receiver) = mpsc::channel();
@@ -576,6 +819,7 @@ pub fn popup(path: PathBuf) -> Result<()> {
     let lookup = lookup_results(task);
     let mut results = None;
     let mut lookup_failed = false;
+    let mut notes = notes::Cache::new(crate::home());
     let mut output = io::stdout();
     let mut frame = ViewFrame::default();
     loop {
@@ -587,7 +831,10 @@ pub fn popup(path: PathBuf) -> Result<()> {
         let items = roots(task, list.filter);
         let top = list.visible_top(&items, body);
         let right = columns.saturating_sub(split + 1);
-        let mut details = detail_lines(task, list.selected, right, results.as_ref());
+        let selected = list.position(&items).map(|index| items[index]);
+        let note = notes.select(task, selected);
+        let mut details = selected.map(|row| detail(task, row, right, results.as_ref(), note))
+            .unwrap_or_default();
         if lookup_failed && !details.is_empty() { details.extend(wrap("결과 조회 미확인", right)); }
         list.detail_top = list.detail_top.min(details.len().saturating_sub(body));
         let mut lines = vec![Vec::new(); rows];
@@ -660,7 +907,7 @@ mod tests {
                 {"id":7,"text":"업무 제목","classification":"work","business_status_label":"진행 중"},
                 {"id":8,"text":"하위 작업","classification":"work","parent_queue_id":7},
                 {"id":3,"text":"개인 제목","classification":"personal"},
-                {"id":9,"text":"원천 하위","source":{"kind":"subtask"}},
+                {"id":9,"text":"원천 하위","classification":"work","source":{"kind":"subtask"}},
                 {"id":2,"text":"분류 대기"},
             ]})
     }
@@ -673,6 +920,51 @@ mod tests {
         assert_eq!(id(roots(&task, 2)[0]), Some(3));
         assert!(detail_lines(&task, Some(7), 60, None).iter().any(|line| line.contains("#8 하위 작업")));
         assert!(!detail_lines(&task, Some(3), 60, None).iter().any(|line| line.contains("#8")));
+    }
+
+    #[test]
+    fn six_rows_01_only_available_roots_in_server_order() {
+        let mut task = snapshot();
+        for count in [0, 1, 5, 6, 7] {
+            let order = [42, 14, 31, 28, 65, 12, 91];
+            let mut items = vec![json!({"id":99,"parent_queue_id":42,"text":"하위"})];
+            for key in &order[..count] {
+                items.push(json!({"id":key,"text":"작업","urgent":*key == 91}));
+            }
+            task["records"] = json!(items);
+            let mut lines = vec![Vec::new(); 10];
+            render_bar(&mut lines, 72, &task, &List::default()).unwrap();
+            assert!(String::from_utf8_lossy(&lines[0]).contains("번호"));
+            if count == 0 {
+                assert!(String::from_utf8_lossy(&lines[1]).contains("표시할 최상위 작업 없음"));
+                assert!(lines[2..].iter().all(Vec::is_empty));
+                continue;
+            }
+            let expected = &order[..count.min(6)];
+            for (line, key) in lines[1..].iter().zip(expected) {
+                assert!(String::from_utf8_lossy(line).contains(&format!("#{key} ")));
+            }
+            assert!(lines[1 + expected.len()..].iter().all(Vec::is_empty));
+        }
+    }
+
+    #[test]
+    fn six_rows_02_scroll_on_seventh_and_refill_after_resize() {
+        let mut task = snapshot();
+        task["records"] = Value::Array((1..=8).map(|id| json!({"id":id,"text":"작업"})).collect());
+        let mut list = List::default();
+        for (selected, top) in [(1,0), (2,0), (3,0), (4,0), (5,0), (6,0), (7,1), (8,2), (8,2)] {
+            move_bar(&task, &mut list, false, 9);
+            assert_eq!((list.selected, list.top), (Some(selected), top));
+        }
+        move_bar(&task, &mut list, true, 6);
+        assert_eq!((list.selected, list.top), (Some(7), 4));
+        let mut lines = vec![Vec::new(); 7];
+        render_bar(&mut lines, 72, &task, &list).unwrap();
+        for (line, key) in lines[1..].iter().zip(3..=8) {
+            assert!(String::from_utf8_lossy(line).contains(&format!("#{key} ")));
+        }
+        assert!(String::from_utf8_lossy(&lines[5]).contains('▶'));
     }
 
     #[test]

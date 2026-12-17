@@ -1,4 +1,5 @@
 """Isolated PTY contract for the installed-style bar, with no live Herdr or queue."""
+import errno
 import fcntl
 import json
 import os
@@ -15,10 +16,45 @@ import tempfile
 import termios
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = os.environ.get("HERDR_TEST_BINARY")
 SGR = re.compile(rb"\x1b\[[0-9;]*m")
+
+
+class PaintedRows:
+    """Keep the rows untouched by a differential PTY repaint."""
+    def __init__(self, fd):
+        self.fd = fd
+        self.pending = b""
+        self.rows = {}
+
+    def until(self, marker, timeout=5):
+        end = time.monotonic() + timeout
+        while marker not in "\n".join(self.rows.values()):
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f"missing PTY marker {marker}")
+            if b"\x1b[?2026l" not in self.pending:
+                if not select.select([self.fd], [], [], remaining)[0]:
+                    raise AssertionError(f"missing PTY marker {marker}")
+                part = os.read(self.fd, 65536)
+                if not part:
+                    raise AssertionError(f"PTY closed before {marker}")
+                self.pending += part
+                continue
+            frame, self.pending = self.pending.split(b"\x1b[?2026l", 1)
+            fields = re.split(r"\x1b\[(\d+);1H", frame.decode())
+            for number, line in zip(fields[1::2], fields[2::2]):
+                self.rows[int(number)] = re.sub(r"\x1b\[[?0-9;]*[A-Za-z]", "", line)
+
+    def move(self, key, selected):
+        os.write(self.fd, key.encode())
+        self.until(f"▶ #{selected} ")
+
+    def detail(self):
+        return "\n".join(line.partition("│")[2].rstrip() for _, line in sorted(self.rows.items()))
 
 
 @unittest.skipUnless(BINARY, "set HERDR_TEST_BINARY to the acceptance build")
@@ -88,22 +124,58 @@ else:
                 dict(id=6, classification="work", title="하위항목", parent_queue_id=92, parent_title="업무항목"),
                 dict(id=4, classification="personal", title="개인항목", urgent=True)])))
 
-    def start(self, **extra):
+    def start(self, *, height=None, **extra):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         try:
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16 if extra else 6, 120, 0, 0))
+            rows = height if height is not None else (16 if extra else 6)
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, 120, 0, 0))
             proc = subprocess.Popen([self.link, "view"], cwd=self.home, env={**self.env, **extra},
                                     stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
         finally:
             os.close(slave)
-        self.addCleanup(self.finish, proc, master)
+        self.addCleanup(self.cleanup_pty, proc, master)
         return proc, master
 
-    def finish(self, proc, master):
-        if proc.poll() is None:
+    def cleanup_pty(self, proc, master):
+        if proc.returncode is None:
+            self.finish(proc, master)
+
+    def finish(self, proc, master, timeout=4):
+        if proc.poll() is not None:
+            self.assertEqual(proc.returncode, 0)
+            return
+        deadline = time.monotonic() + timeout
+        # The HUD can ignore q while the popup's EOF is still in transit.
+        # Drain pending output so the child cannot block on a full PTY.
+        retry = time.monotonic() + 0.2
+        try:
             os.write(master, b"q")
-            proc.wait(timeout=4)
+            while proc.poll() is None:
+                now = time.monotonic()
+                if now >= deadline:
+                    self.fail("isolated PTY did not exit before deadline")
+                if retry is not None and now >= retry:
+                    os.write(master, b"q")
+                    retry = None
+                if select.select([master], [], [], min(0.05, deadline - now))[0]:
+                    try:
+                        if os.read(master, 65536):
+                            continue
+                    except OSError as error:
+                        if error.errno != errno.EIO:
+                            raise
+                    proc.wait(timeout=max(0.01, deadline - time.monotonic()))
+                    break
+        finally:
+            # Only this test's Popen child. Never hide a timeout as success.
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
         self.assertEqual(proc.returncode, 0)
 
     def screen(self, fd, text, timeout=5):
@@ -195,7 +267,7 @@ else:
         self.finish(popup, detail)
         self.screen(fd, "▶ #4")
         self.finish(proc, fd)
-        self.assertEqual(self.calls(), ["queue-list --all --json","results by-task 92 4"])
+        self.assertEqual(self.calls(), ["queue-list --all --json","results by-task 92 4 6"])
         self.assert_quiet()
 
     def test_IND_03_refresh_reexecutes_in_place_without_scope(self):
@@ -220,6 +292,204 @@ else:
         self.assertFalse(self.saved.exists())
         self.assert_quiet()
 
+    def test_SIX_03_nine_lines_reserve_header_summary_and_shortcuts(self):
+        payload = json.loads(self.fixture.read_text())
+        original = payload["items"]
+        more = [dict(id=key, title=f"작업{key}", classification="work") for key in (71, 23, 58, 17, 36)]
+        for count, expected in [(5, [92, 4, 71, 23, 58]), (7, [92, 4, 71, 23, 58, 17])]:
+            with self.subTest(roots=count):
+                payload["items"] = original + more[:count - 2]
+                self.fixture.write_text(json.dumps(payload))
+                proc, fd = self.start(height=9)
+                data = SGR.sub(b"", self.screen(fd, f"작업{expected[-1]}"))
+                self.assertIn("번호".encode(), data)
+                self.assertIn(b"\x1b[8;1H", data)
+                self.assertIn(b"\x1b[9;1H", data)
+                self.assertIn("Enter 상세".encode(), data)
+                self.assertEqual([int(key) for key in re.findall(rb"#(\d+)", data)], expected)
+                self.finish(proc, fd)
+                self.assert_quiet()
+        self.assertEqual(self.calls(), ["queue-list --all --json"] * 2)
+
+    def detail_bar(self, items):
+        payload = json.loads(self.fixture.read_text())
+        payload["items"] = items
+        self.fixture.write_text(json.dumps(payload))
+        proc, fd = self.start(height=9)
+        bar = PaintedRows(fd)
+        bar.until(items[0]["title"])
+        return proc, bar
+
+    def open_detail(self, bar, selected):
+        os.write(bar.fd, b"\r")
+        client, params = self.request("pane.get")
+        self.assertEqual(params, {"pane_id": "hud"})
+        self.respond(client, {"pane": {"pane_id": "hud", "focused": True,
+                                       "tab_id": "tab", "workspace_id": "ws"}})
+        client, params = self.request("plugin.pane.open")
+        self.assertEqual(params["placement"], "popup")
+        self.assertEqual(set(params["env"]), {"VIBE_HERDR_WORK_LIST_SOCKET"})
+        proc, fd = self.start(height=28, **params["env"])
+        self.respond(client, {})
+        detail = PaintedRows(fd)
+        detail.until(f"▶ #{selected} ")
+        return proc, detail
+
+    def assert_six(self, bar, expected, selected):
+        self.assertEqual(sorted(bar.rows), list(range(1, 10)))
+        self.assertIn("번호", bar.rows[1])
+        tasks = [bar.rows[i] for i in range(2, 8)]
+        self.assertEqual([re.findall(r"#(\d+)\s+\|", line) for line in tasks],
+                         [[str(key)] for key in expected])
+        self.assertEqual([key for key, line in zip(expected, tasks) if "▶" in line],
+                         [] if selected is None else [selected])
+        self.assertNotRegex(bar.rows[8], r"#\d+\s+\|")
+        self.assertIn("Enter 상세", bar.rows[9])
+
+    def test_DETAIL_03_seventh_root_cache_and_six_row_return(self):
+        work = self.home / "Project/para/01.Projects"
+        personal = self.home / "Project/personal/PARA/01.Projects"
+        for folder in (work, personal):
+            folder.mkdir(parents=True)
+        linked, other, child = work / "W.md", personal / "P.md", work / "child.md"
+        linked.write_text("## 개요\nWORK_A")
+        other.write_text("## 개요\nPERS_A")
+        (work / "Root8.md").write_text("## 개요\nDECOY")
+        items = [dict(id=i, title=f"Root{i}", classification="work")
+                 for i in (1, 2, 4, 5, 6, 7, 8)]
+        items[-1]["request_data"] = {"note_path": str(linked)}
+        items.extend([
+            dict(id=3, title="Child", classification="work", parent_queue_id=8,
+                 parent_title="Root8", request_data={"note_path": str(child)}),
+            dict(id=9, title="Root9", classification="personal", request_data={"note_path": str(other)}),
+            dict(id=10, title="Root10", classification="personal"),
+        ])
+        proc, bar = self.detail_bar(items)
+        self.assert_six(bar, [1, 2, 4, 5, 6, 7], None)
+        for key in (1, 2, 4, 5, 6, 7, 8):
+            bar.move("j", key)
+        self.assert_six(bar, [2, 4, 5, 6, 7, 8], 8)
+        self.assertEqual(self.calls(), ["queue-list --all --json"])
+        popup, detail = self.open_detail(bar, 8)
+        self.assertIn("WORK_A", detail.detail())
+        self.assertIn("Child", detail.detail())
+        self.assertNotRegex(detail.detail(), "DECOY|PERS_A")
+        detail.move("j", 9)
+        self.assertIn("PERS_A", detail.detail())
+        self.assertNotIn("WORK_A", detail.detail())
+        stamp = linked.stat().st_mtime_ns
+        linked.write_text("## 개요\nWORK_B")
+        os.utime(linked, ns=(stamp, stamp))
+        self.assertEqual(linked.stat().st_mtime_ns, stamp)
+        detail.move("k", 8)
+        self.assertIn("WORK_A", detail.detail())
+        self.assertNotIn("WORK_B", detail.detail())
+        detail.move("j", 9)
+        os.utime(linked, ns=(stamp, stamp + 10_000_000_000))
+        detail.move("k", 8)
+        self.assertIn("WORK_B", detail.detail())
+        self.assertNotIn("WORK_A", detail.detail())
+        detail.move("j", 9)
+        linked.chmod(0)
+        try:
+            detail.move("k", 8)
+            self.assertIn("노트 접근 제한", detail.detail())
+            self.assertNotRegex(detail.detail(), "WORK_A|WORK_B|PERS_A")
+        finally:
+            linked.chmod(0o600)
+        # Move back inside the scrolled page. Resetting the offset to zero
+        # would still show the selection but would bring Root1 back.
+        detail.move("k", 7)
+        self.finish(popup, detail.fd)
+        bar.until("▶ #7 ")
+        self.assert_six(bar, [2, 4, 5, 6, 7, 8], 7)
+        bar.move("j", 8)
+        bar.move("j", 9)
+        self.assert_six(bar, [4, 5, 6, 7, 8, 9], 9)
+        bar.move("j", 10)
+        self.assert_six(bar, [5, 6, 7, 8, 9, 10], 10)
+        bar.move("k", 9)
+        self.assert_six(bar, [5, 6, 7, 8, 9, 10], 9)
+        self.finish(proc, bar.fd)
+        self.assertFalse(child.exists())
+        self.assertEqual(self.calls(), ["queue-list --all --json", "results by-task 1 2 4 5 6 7 8 9 10 3"])
+        self.assert_quiet()
+
+    def test_DETAIL_04_note_notices_keep_queue_and_hide_denied_text(self):
+        work = self.home / "Project/para/01.Projects"
+        personal = self.home / "Project/personal/PARA/01.Projects"
+        for folder in (work, personal):
+            folder.mkdir(parents=True)
+        dup, denied, private = work / "dup.md", work / "denied.md", personal / "private.md"
+        for path in (dup, denied, private):
+            path.write_text("## 개요\nFORBIDDEN")
+        denied.chmod(0)
+        escape, invalid, blank = work / "link.md", work / "bad.md", work / "empty.md"
+        escape.symlink_to(private)
+        invalid.write_bytes(b"\xff")
+        blank.write_text(" \n\t")
+        cases = [
+            (None, "노트 미연결"), (" ", "연결 경로 공란"),
+            (work / "absent.md", "연결 파일 없음"), (blank, "노트 내용 없음"),
+            (denied, "노트 접근 제한"), (private, "경로 범위 불일치"),
+            (dup, "노트 중복 연결"), (dup, "노트 중복 연결"),
+            (escape, "경로 범위 불일치"), (work / "../x.md", "경로 범위 불일치"),
+            (invalid, "노트 읽기 미확인"), (work / "a.txt", "경로 범위 불일치"),
+            (dup, "경로 범위 불일치"), (None, "노트 미연결"),
+        ]
+        items = [dict(id=100+i, title=f"Root{100+i}", classification="personal" if i == 12 else "work",
+                      request_data={} if path is None else {"note_path": str(path)})
+                 for i, (path, _) in enumerate(cases)]
+        items[-1]["request_data"]["note_path"] = None
+        proc, bar = self.detail_bar(items)
+        bar.move("j", 100)
+        popup, detail = self.open_detail(bar, 100)
+        for i, (_, expected) in enumerate(cases):
+            if i:
+                detail.move("j", 100+i)
+            with self.subTest(queue=100+i):
+                text = detail.detail()
+                self.assertIn(f"Root{100+i}", text)
+                self.assertNotIn("FORBIDDEN", text)
+                self.assertIn(expected, text.splitlines())
+        self.finish(popup, detail.fd)
+        bar.until("▶ #113 ")
+        self.finish(proc, bar.fd)
+        self.assert_quiet()
+
+    def test_DETAIL_05_cleanup_reaps_popup_before_hud_on_failure(self):
+        proc, bar = self.detail_bar([self.work])
+        bar.move("j", 92)
+        popup, detail = self.open_detail(bar, 92)
+        detail.until("결과확인")
+        # Simulate unwinding an assertion before the selection changes. The
+        # bar may not repaint on return, so teardown must not await a marker.
+        with self.assertRaisesRegex(AssertionError, "fixture abort"):
+            try:
+                self.fail("fixture abort")
+            finally:
+                self.cleanup_pty(popup, detail.fd)
+                self.cleanup_pty(proc, bar.fd)
+        self.assertEqual((popup.returncode, proc.returncode), (0, 0))
+
+    def test_DETAIL_06_timeout_is_reported_and_child_reaped(self):
+        proc, bar = self.detail_bar([self.work])
+        # Drop only this test's quit bytes to exercise the bounded failure path.
+        write = os.write
+
+        def drop_quit(fd, data):
+            if fd == bar.fd and data == b"q":
+                return 1
+            return write(fd, data)
+
+        with patch.object(os, "write", side_effect=drop_quit):
+            with self.assertRaisesRegex(AssertionError, "did not exit before deadline"):
+                self.finish(proc, bar.fd, timeout=0.3)
+        self.assertIsNotNone(proc.returncode)
+        self.assertNotEqual(proc.returncode, 0)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(proc.pid, os.WNOHANG)
+
     def test_IND_04_tab_layout_does_not_probe_work_process(self):
         work = {"pane_id":"work","workspace_id":"ws","tab_id":"tab","terminal_id":"a"}
         hud = {**work,"pane_id":"hud","label":"현재 상태 · TUI","terminal_id":"b"}
@@ -228,7 +498,7 @@ else:
                           "first":{"type":"pane","pane_id":"work"},"second":{"type":"pane","pane_id":"hud"}}}
         panes = {"panes":[work,hud]}
         sizes = {"layout":{"area":{"height":40,"width":90},
-                           "panes":[{"pane_id":"hud","rect":{"width":90,"height":8}}]}}
+                           "panes":[{"pane_id":"hud","rect":{"width":90,"height":11}}]}}
         with subprocess.Popen([self.link,"bar","ensure","--current"], env=self.env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             for method, result in [
@@ -240,10 +510,14 @@ else:
                 client, params = self.request(method)
                 if method == "pane.process_info":
                     self.assertEqual(params, {"pane_id":"hud"})
+                if method == "layout.set_split_ratio":
+                    self.assertAlmostEqual(params["ratio"], 29 / 40)
+                    layout["root"]["ratio"] = params["ratio"]
                 self.respond(client, result)
             output, _ = proc.communicate(timeout=3)
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(json.loads(output)["status"], "reused")
+        self.assertEqual(json.loads(output)["height_rows"], 11)
         self.assert_quiet()
 
 

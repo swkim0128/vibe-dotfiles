@@ -172,7 +172,7 @@ fn load_bar(view: &Value) -> Result<Value> {
         return Err("bar.json: 기존 split/down 배치·높이·비율 설정을 확인하세요".into());
     }
     config["target_content_rows"] = if view["task"]["top_level_bar"] == true {
-        json!(6)
+        json!(work_list::BAR_CONTENT_ROWS)
     } else {
         json!(view["queue"]["max_rows"].as_u64().ok_or("view max_rows 없음")? + 4)
     };
