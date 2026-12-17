@@ -23,6 +23,7 @@ mod slack_mentions;
 mod ace_inbox;
 mod completion_alert;
 mod names;
+mod queue;
 mod work_list;
 
 fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String> {
@@ -936,14 +937,19 @@ fn task_observation(scope: Option<&mut Value>, style: &Value) -> Value {
     if style["task"]["top_level_bar"] == true {
         scope["defer_task_results"] = json!(true);
     }
-    let script = hud_adapter();
-    let python = home().join(string(&style["subagents"], "python_relative_path"));
-    let raw = (|| -> Result<String> {
-        run(python.to_str().ok_or("invalid adapter Python path")?,
-            &["-B", script.to_str().ok_or("invalid adapter path")?, "--current-task", &scope.to_string()],
-            Duration::from_secs(style["task"]["adapter_timeout_seconds"].as_u64().unwrap_or(6)))
-    })();
-    let mut result = queue_display_snapshot(raw.as_deref().unwrap_or(""));
+    // view.json task.engine: "rust" uses queue.rs; anything else keeps the hud.py adapter (rollback).
+    let mut result = if style["task"]["engine"] == "rust" {
+        queue::observe(scope)
+    } else {
+        let script = hud_adapter();
+        let python = home().join(string(&style["subagents"], "python_relative_path"));
+        let raw = (|| -> Result<String> {
+            run(python.to_str().ok_or("invalid adapter Python path")?,
+                &["-B", script.to_str().ok_or("invalid adapter path")?, "--current-task", &scope.to_string()],
+                Duration::from_secs(style["task"]["adapter_timeout_seconds"].as_u64().unwrap_or(6)))
+        })();
+        queue_display_snapshot(raw.as_deref().unwrap_or(""))
+    };
     if result["state"] == "failed" && result["view"] == "queue" {
         result["view"] = json!("unified");
         result["read_only"] = json!(true);

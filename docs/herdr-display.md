@@ -249,6 +249,8 @@ Go To의 한글 이동 후보는 `herdr/patches/goto-hangul.patch`에 보관한�
 
 `t`로 작업 상세를 열고 위·아래 방향키로 전체 thread ID·대기사유·현재 단계/판본/시도의 실제 결과·산출물 판본/원문 참조/최신 확인 결정·다음 행동을 읽는다. `t`·`Esc`는 요약으로 돌아간다. 상세의 `s`는 기존 부모 서브 관측을 별도로 펼치며, `a` 동작 메뉴와 알림·시스템 행은 유지한다. 열람·접수·실행 상태를 승인·완료로 처리하지 않는다. raw stdout/stderr는 표시하지 않으며, 판본·시도가 유효하고 현재 단계와 일치하는 `kind=result`만 결과 근거로 사용한다.
 
+큐 조회 엔진은 `view.json`의 `task.engine`으로 고른다. 기본값과 키가 없거나 알 수 없는 값은 `"python"`이며 기존처럼 `hud.py --current-task`를 부른다. `"rust"`이면 실행기 안의 `herdr/runtime/src/queue.rs`가 같은 scope 검증(부모 미연결 조회 전용 포함)·공개 CLI 1회 조회(1MiB·`queue_timeout_seconds` 제한, DB `locked|busy`는 `transient_failure`)·투영 계약 검사·부모 Codex 사이드바 캐시·`*.observation.json` receipt(`engine: "rust"`, Python 필드는 null)를 수행하고 같은 JSON을 돌려준다. 되돌리기는 `task.engine`을 `"python"`으로 바꾸고 해당 TUI를 `--relaunch`하는 것이며, `hud.py`는 비교 기준으로 그대로 둔다. 두 엔진의 투영 동등성은 `cargo test`의 `projection_matches_python_queue_projection`이 확인한다(`VIBE_QUEUE_LIVE_FIXTURE=<queue-list --all --json 출력 파일>`로 실제 응답도 비교 가능).
+
 조회 실패·부모 미연결·scope 불일치·원천 기록 시각 미확인·오래된 기록을 구분한다. 확인 시각은 조회한 시각이며 기록의 갱신을 뜻하지 않는다. 없는 세부 단계·확인·갱신 시각은 미기록으로 남기고, 대기 중 다음 행동은 저장된 재개 조건을 우선한다.
 
 별도 상태 팝업에서만 명시한 대화의 서브에이전트를 관측한다. `vibe-herdr status-popup --parent-pane <pane-id>`는 같은 탭의 공식 대화 참조를 검증한다. 하단에서는 이 옵션을 받지 않는다.
