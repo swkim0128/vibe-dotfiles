@@ -1,5 +1,13 @@
 # HANDOFF — Session Context Transfer
 
+## SETTINGS_DIRECT_1213 · 2026-12-13
+
+- 위치 `/Users/eunsol/Project/vibe-dotfiles`, master `b53be0d09a7549dc36e1bdd03306ba38deb4bee4`. 기존 단일 트리에서 직접 작업. 근거 `/private/tmp/RESULTS-STOP-20261213.hGO3bKbu/remaining.*`. 별도 조회 엔진 미커밋 4경로 보존.
+- 승인 범위는 하단 자체 갱신 지원, dashboard_config 오류 재현·최소 수정, 보호된 선별 검증과 복귀본 확보 후 안전한 업무 Mac 로컬 반영, 이번 검증분만 개인 origin 일반 커밋·push·SHA 대조.
+- 부모 working 중 거부된 하단 교체 재시도·래핑·우회 금지. 부모·입력·포커스·세션 조작, 구판 강제 주입·종료·교체, 권한·신뢰 변경, 비밀 노출, ACK·재전송·서비스 배포나 재기동·외부 발신 금지.
+- 최종 master 및 origin/master `3fb8cf2a973b4b542d0c8cd0edbea4865aef1bc2` 일치. SOP §4·verify 적용, 선별 4건과 격리 PTY 자체 갱신 통과. 업무 Mac 설치판 90f9f6a10720, 복귀본은 위 근거 디렉터리의 direct.tui.rollback/. 기존 PID 87848은 자체 갱신 미지원으로 조작하지 않음. 부모와 하단 연결 유지. 전역 포커스 관측값은 달랐으며 조작 없음.
+- dashboard_config 오류는 훅 경로 0건으로 재현, 공용·전용 HUD 설정 탐색 수정 반영. 이후 native_http URLError, 로컬 수신 프로세스 미확인. 다음 정상 하단 시작 시 신판 화면 확인, 서비스가 정상 제공될 때 서브 조회만 확인. 기존 교체 재시도·서비스 기동 금지.
+
 > 이전 세션 작업 컨텍스트. 새 세션(다른 PC 포함)에서 이 파일을 읽고 이어서 작업.
 > (구 2026-07-07 핸드오프는 완료되어 대체됨.)
 
