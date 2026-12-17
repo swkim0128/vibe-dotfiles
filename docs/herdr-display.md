@@ -14,7 +14,7 @@
 
 현재 화면 재현에는 `herdr/config.toml`의 `status_indicators="symbols"`, `theme.name="terminal"`과 같은 저장 설정 외에 실행 중인 Herdr 본체·표시 실행기·등록 플러그인을 구분해야 한다. 설정 파일 일치나 PATH 링크 변경만으로 실행 중인 본체가 교체되지는 않는다. 같은 Ghostty 설정은 공통 `gui_config` 단계의 `ghostty/config`로 배포하며 실제 터미널의 테마·폰트 반영은 해당 기기에서 확인한다.
 
-`prefix+i`·`prefix+ㅑ`는 `vibe.top-alert.toggle-bar`를 통해 기존 `bin/herdr-bar-control.sh`를 호출한다. 현재 탭에 상태 TUI가 없으면 기존 `bar ensure`로 준비하고, 하나 있으면 pane·terminal·PID·전체 폭 하단 배치를 다시 확인해 해당 상태 TUI만 닫는다. 플러그인의 `bar` action은 같은 helper의 `ensure`로 준비·재사용하며 `tui`는 설치된 표시 실행기를 사용한다. 중복 TUI·문맥 불일치·배치/프로세스 변경은 생성·종료 없이 중단한다. 12행 확대나 본체 패치 빌드·배포는 이 연결에 포함하지 않는다. 본체 반영은 [패치 안내](../herdr/patches/README.md)를 따르며, Git 반영과 각 기기의 플러그인 설치·실제 키 동작 확인은 구분한다.
+`prefix+i`·`prefix+ㅑ`는 `vibe.top-alert.toggle-bar`를 통해 기존 `bin/herdr-bar-control.sh`를 호출한다. 현재 탭에 상태 TUI가 없으면 기존 `bar ensure`로 준비하고, 하나 있으면 pane·terminal·PID·전체 폭 하단 배치를 다시 확인해 해당 상태 TUI만 닫는다. 플러그인의 `bar` action은 같은 helper의 `ensure`로 준비·재사용하며 `tui`는 설치된 표시 실행기를 사용한다. 중복 TUI·문맥 불일치·배치/프로세스 변경은 생성·종료 없이 중단한다. 12행 확대나 본체 패치 빌드·배포는 이 연결에 포함하지 않는다. 본체 반영은 [패치 안내](../herdr/patches/README.md)를 따르며, Git 반영과 각 기기의 플러그인 설치·실제 키 동작 확인은 구분한다. 플러그인 설치 폴더의 `bin/herdr-bar-control.sh`는 복사본이 아니라 이 저장소 파일을 가리키는 링크로 둔다 — 복사본은 이후 수정이 반영되지 않아 2026-12-17 Claude 패널에서 `prefix+i` 열기가 「Codex 패널이 아닙니다」로 중단됐다.
 
 시스템 지표·Dock 알림·시각은 하단 상태 TUI에서 확인하고, AI pane 제목에는 경로·브랜치·모델·작업 제목을 보고한다. workspace·tab·pane 이름과 agent의 `working/blocked/done/idle/unknown` 상태는 sidebar에서 확인한다. workspace마다 반복되던 시스템 지표 행은 제거했으며 공용 sys_* metadata 갱신은 유지한다. `done`은 Herdr의 관측 상태이며 요청 큐의 완료 상태를 뜻하지 않는다.
 
