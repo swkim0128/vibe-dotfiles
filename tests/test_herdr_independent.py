@@ -80,6 +80,9 @@ if sys.argv[1:] == ["queue-list", "--all", "--json"]:
     print((root / "fixture").read_text())
 elif sys.argv[1:3] == ["results", "by-task"]:
     print(json.dumps({"result":{"items":{"92":[{"summary":"결과확인"}]}}}))
+elif sys.argv[1:3] == ["todo", "list"]:
+    print(json.dumps({"ok":True,"result":{"items":{"92":{"todos":[{"id":1,"title":"할일항목","status":"open","memo":"메모본문"}],
+        "todo_progress":{"done":0,"total":1,"percent":0,"complete":False}}},"cursor":1}}))
 else:
     sys.exit(2)
 ''')
@@ -260,14 +263,19 @@ else:
         popup, detail = self.start(**params["env"])
         self.respond(client, {})
         data = SGR.sub(b"", self.screen(detail, "결과확인")).decode()
-        for marker in ("✓ 초안", "▶ 검토", "업무 상태 진행 중", "실행 상태 대기", "local v8"):
+        for marker in ("✓ 초안", "▶ 검토", "업무 상태 진행 중", "☐ 할일항목 — 메모본문", "o 펼치기"):
             self.assertIn(marker, data)
+        self.assertNotIn("실행 상태 대기", data)
+        # The auxiliary block sits at the bottom of the detail column: expand, then scroll to it.
+        os.write(detail, b"o" + b"\x1b[C" * 20)
+        data = SGR.sub(b"", self.screen(detail, "local v8")).decode()
+        self.assertIn("실행 상태 대기", data)
         os.write(detail, b"\x1b[B")
         self.screen(detail, "▶ #4")
         self.finish(popup, detail)
         self.screen(fd, "▶ #4")
         self.finish(proc, fd)
-        self.assertEqual(self.calls(), ["queue-list --all --json","results by-task 92 4 6"])
+        self.assertEqual(self.calls(), ["queue-list --all --json","results by-task 92 4 6","todo list 92 4 6"])
         self.assert_quiet()
 
     def test_IND_03_refresh_reexecutes_in_place_without_scope(self):
@@ -412,7 +420,10 @@ else:
         self.assert_six(bar, [5, 6, 7, 8, 9, 10], 9)
         self.finish(proc, bar.fd)
         self.assertFalse(child.exists())
-        self.assertEqual(self.calls(), ["queue-list --all --json", "results by-task 1 2 4 5 6 7 8 9 10 3"])
+        # One read each per popup; the checklist read may still be in flight when the popup closes.
+        calls = self.calls()
+        self.assertEqual(calls[:2], ["queue-list --all --json", "results by-task 1 2 4 5 6 7 8 9 10 3"])
+        self.assertIn(calls[2:], ([], ["todo list 1 2 4 5 6 7 8 9 10 3"]))
         self.assert_quiet()
 
     def test_DETAIL_04_note_notices_keep_queue_and_hide_denied_text(self):

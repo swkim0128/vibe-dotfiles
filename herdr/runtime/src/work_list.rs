@@ -519,18 +519,22 @@ fn flow_line(flow: &Value, width: usize) -> String {
 }
 
 fn wrap(text: &str, width: usize) -> Vec<String> {
+    // Break at the last space when possible so identifiers and words stay whole; fall back to
+    // characters for long unbroken tokens. Spaces move to the next line, so concatenation is lossless.
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {
         let clean = plain(&paragraph.replace('\t', "    "), usize::MAX);
-        let mut start = 0;
-        let mut used = 0;
+        let (mut start, mut used, mut space) = (0, 0, None::<usize>);
         for (index, ch) in clean.char_indices() {
             let size = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if used + size > width && index > start {
-                lines.push(clean[start..index].to_owned());
-                start = index;
-                used = 0;
+            while used + size > width && index > start {
+                match space.filter(|at| *at > start) {
+                    Some(at) => { lines.push(clean[start..at].to_owned()); start = at; used = clean[start..index].width(); }
+                    None => { lines.push(clean[start..index].to_owned()); start = index; used = 0; }
+                }
+                space = None;
             }
+            if ch == ' ' && index > start { space = Some(index); }
             used += size;
         }
         lines.push(clean[start..].to_owned());
@@ -645,21 +649,108 @@ fn issue_id(text: &str) -> Option<String> {
         .find(text).map(|m| m.as_str().to_ascii_uppercase())
 }
 
-fn detail(task: &Value, record: &Value, width: usize, results: Option<&Value>, note: &notes::Note) -> Vec<String> {
+const DEFAULT_NEXT: &str = "요청의 기존 요구·계획·승인 범위를 확인";
+const SUMMARY_LINES: usize = 6;
+const TODO_MARK: [(&str, &str); 4] = [("open", "☐"), ("doing", "◐"), ("done", "☑"), ("skipped", "⊘")];
+
+fn closed(record: &Value) -> bool { matches!(record["business_status"].as_str(), Some("done" | "cancelled")) }
+
+/// A result may be plain text or the queue's `{outcome, evidence}` object.
+fn result_text(value: &Value) -> Option<String> {
+    if let Some(text) = nonempty(value) { return Some(text.to_owned()); }
+    let parts = [nonempty(&value["outcome"]), nonempty(&value["evidence"])].into_iter().flatten().collect::<Vec<_>>();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// Keep the readable part of a long field. Bracketed preservation blocks (`[실제 원천 연결]` …
+/// up to the next blank line), raw JSON and `근거:` pointer lines fold away, and the rest is
+/// capped at SUMMARY_LINES wrapped lines. Returns (summary, folded source lines).
+fn fold(text: &str, width: usize) -> (String, usize) {
+    let (mut kept, mut folded, mut in_block) = (Vec::new(), 0, false);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() { in_block = false; kept.push(""); continue; }
+        if trimmed.starts_with('[') { in_block = true; }
+        if in_block || trimmed.contains("{\"") || trimmed.starts_with("근거:") { folded += 1; continue; }
+        kept.push(line);
+    }
+    while kept.last() == Some(&"") { kept.pop(); }
+    // Count height at a readable width so a narrow pane does not fold a short paragraph.
+    let measure = width.max(40);
+    let mut summary: Vec<String> = Vec::new();
+    let mut used = 0;
+    for (index, line) in kept.iter().enumerate() {
+        let wrapped = wrap(line, measure);
+        if used + wrapped.len() > SUMMARY_LINES {
+            let rest = kept[index..].iter().filter(|rest| !rest.trim().is_empty()).count();
+            if used == 0 {
+                // A single long first paragraph: keep its opening lines and fold the remainder.
+                summary.push(format!("{}…", wrapped[..SUMMARY_LINES].concat()));
+            }
+            folded += rest;
+            break;
+        }
+        used += wrapped.len();
+        summary.push((*line).to_owned());
+    }
+    (summary.join("\n"), folded)
+}
+
+fn issue_keys(text: &str) -> Vec<String> {
+    static KEY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = KEY.get_or_init(|| regex::Regex::new(r#""issue_key"\s*:\s*"([A-Z][A-Z0-9]+-\d+)""#).unwrap());
+    re.captures_iter(text).map(|c| c[1].to_owned()).collect()
+}
+
+fn todo_entry<'a>(todos: Option<&'a Value>, record: &Value) -> Option<&'a Value> {
+    todos?.get(record["id"].to_string()).filter(|entry| entry["todos"].as_array().is_some_and(|t| !t.is_empty()))
+}
+
+/// D2: child-task progress when there are child tasks, otherwise the checklist.
+fn primary_progress(record: &Value, todo: Option<&Value>) -> Option<String> {
+    let children = &record["progress"];
+    if children["denominator"].as_u64().is_some_and(|n| n > 0) {
+        return Some(format!("{}/{}", children["numerator"].as_u64().unwrap_or(0), children["denominator"]));
+    }
+    let checklist = &todo?["todo_progress"];
+    checklist["total"].as_u64().filter(|n| *n > 0).map(|n| format!("{}/{n}", checklist["done"].as_u64().unwrap_or(0)))
+}
+
+fn stage_text(record: &Value) -> String {
+    if record["stage_pending"] == true { return "미기록".to_owned(); }
+    nonempty(&record["flow"]["stage"]).unwrap_or("미기록").replace("현재 단계 미확인", "미기록")
+}
+
+fn phase_label(phase: &str) -> &str {
+    match phase {
+        "intake" => "접수", "requirements" => "요구 정리", "plan" => "계획", "test_design" => "설계",
+        "implement" => "구현", "local_verify" => "검증", "report" => "보고", "deploy_prepare" => "배포 준비",
+        "deploy" => "배포", "request_review" => "검토 요청", "requester_confirm" => "확인", other => other,
+    }
+}
+
+fn detail(task: &Value, record: &Value, width: usize, results: Option<&Value>, todos: Option<&Value>,
+          note: &notes::Note, expanded: bool) -> Vec<String> {
     if width < 2 { return Vec::new(); }
-    let mut lines = wrap(&format!("#{} {}", record["id"], caption(record)), width);
-    let state = format!("{} · 업무 상태 {} · 실행 상태 {}", class_name(record), status(record), execution_label(record));
+    // 1. Title: at most two lines unless expanded.
+    let title = wrap(&format!("#{} {}", record["id"], caption(record)), width);
+    let mut lines = if expanded || title.len() <= 2 { title } else {
+        vec![title[0].clone(), plain(&format!("{}…", title[1..].concat()), width)]
+    };
+    // 2. One state line: business status, stage, primary progress. Execution moves to the auxiliary block.
+    let todo = todo_entry(todos, record);
+    let progress = primary_progress(record, todo).map(|p| format!(" · 진행 {p}")).unwrap_or_default();
+    let state = format!("{} · 업무 상태 {} · 단계 {}{progress}", class_name(record), status(record), stage_text(record));
     lines.extend(wrap(&state, width).iter().map(|s| styled(s, state_color(record), "1")));
-    let result = result_for(results, record);
-    if let Some(name) = nonempty(&record["flow"]["name"]) {
-        let stage = nonempty(&record["flow"]["stage"]).unwrap_or("현재 단계 미확인");
-        lines.extend(wrap(&format!("{name} · {stage}"), width));
+    // 3. Warnings, only when they apply.
+    let mut warnings = Vec::new();
+    if closed(record) && matches!(record["execution_status"].as_str(), Some("queued" | "running")) {
+        warnings.push(format!("실행 기록 미종료 — 업무는 {}, 실행 원장 {}", status(record), execution_label(record)));
     }
-    lines.extend(wrap(freshness(record, result), width));
-    for (key, label) in [("phase","실행 단계"), ("received_at","접수"), ("updated_at","수정")] {
-        if let Some(text) = nonempty(&record[key]) { lines.extend(wrap(&format!("{label}  {text}"), width)); }
-    }
-    if let Some(notice) = note.notice { lines.extend(wrap(notice, width)); }
+    let open_todos = todo.and_then(|t| t["todos"].as_array()).map(|items| items.iter()
+        .filter(|item| matches!(item["status"].as_str(), Some("open" | "doing"))).count()).unwrap_or(0);
+    if todo.is_some_and(|t| t["todo_progress"]["complete"] == true) { warnings.push("체크리스트 완료 — 단계 확인 필요".to_owned()); }
+    if closed(record) && open_todos > 0 { warnings.push(format!("닫히지 않은 할 일 {open_todos}건")); }
     if let (Some(note_state), Some(queue_state)) = (note.status.as_deref(), nonempty(&record["business_status"])) {
         let code = match note_state {
             "대기" => "queued", "진행 중" => "in_progress", "확인 대기" => "confirmation_wait",
@@ -668,80 +759,114 @@ fn detail(task: &Value, record: &Value, width: usize, results: Option<&Value>, n
         };
         if matches!(code, "queued" | "in_progress" | "confirmation_wait" | "condition_wait" | "on_hold" | "done" | "cancelled")
             && code != queue_state {
-            lines.extend(wrap("노트 상태 불일치 · 큐 상태 유지", width));
+            warnings.push("노트 상태 불일치 · 큐 상태 유지".to_owned());
         }
     }
-    let source = nonempty(&record["source"]["key"]).or_else(|| nonempty(&record["source"]["identifier"]));
+    for warning in warnings { lines.extend(wrap(&warning, width).iter().map(|s| styled(s, "1;33", "1"))); }
+    if let Some(notice) = note.notice { lines.extend(wrap(notice, width)); }
+
     let report = &record["user_report"];
     let goal = nonempty(&record["goal"]);
     let criteria = nonempty(&record["completion_criteria"]);
-    let next = nonempty(&report["next_action"]);
+    let next = nonempty(&report["next_action"]).filter(|text| text.trim() != DEFAULT_NEXT);
     let mut seen = std::collections::HashSet::from([normalized(caption(record))]);
     let mut issues = std::collections::HashSet::new();
-    let mut main = Vec::new();
-    let mut recent = Vec::new();
-    let mut links = Vec::new();
-    // Reserve queue text first, regardless of where its section is displayed.
-    let mut add = |group: &mut Vec<(&'static str, String)>, label: &'static str, text: &str| {
-        let key = normalized(text);
-        if key.is_empty() || !seen.insert(key) { return false; }
+    let mut sections: Vec<(&'static str, Vec<(String, bool)>)> = Vec::new();
+    // `dedupe` names the original text to deduplicate on (a summary is keyed by its original).
+    let mut add = |sections: &mut Vec<(&'static str, Vec<(String, bool)>)>, label: &'static str, text: &str, dedupe: Option<&str>| {
+        if normalized(text).is_empty() { return false; }
+        if let Some(original) = dedupe { if !seen.insert(normalized(original)) { return false; } }
         if label == "이슈" && issue_id(text).is_some_and(|id| !issues.insert(id)) { return false; }
-        group.push((label, text.to_owned()));
+        match sections.iter_mut().find(|(name, _)| *name == label) {
+            Some((_, entries)) => entries.push((text.to_owned(), false)),
+            None => sections.push((label, vec![(text.to_owned(), false)])),
+        }
         true
     };
-    if let Some(value) = source { add(&mut links, "이슈", value); }
-    for (label, value) in [("목표", goal), ("완료 조건", criteria),
-        ("상세", nonempty(&report["current_description"])), ("단계 근거", nonempty(&record["reason"])),
-        ("다음 행동", next)] {
-        if let Some(value) = value { add(&mut main, label, value); }
+    // 4. Checklist.
+    if let Some(items) = todo.and_then(|t| t["todos"].as_array()) {
+        for item in items {
+            let mark = TODO_MARK.iter().find(|(s, _)| item["status"] == *s).map(|(_, m)| *m).unwrap_or("?");
+            let memo = nonempty(&item["memo"]).map(|m| format!(" — {}", m.lines().next().unwrap_or(""))).unwrap_or_default();
+            add(&mut sections, "해야 할 일", &format!("{mark} {}{memo}", nonempty(&item["title"]).unwrap_or("")), None);
+        }
     }
-    for (label, value) in [("진행", nonempty(&report["user_reported_current_progress"])),
-        ("결과", result.and_then(|v| nonempty(&v["summary"]))), ("기록 결과", nonempty(&record["result"]))] {
-        if let Some(value) = value { add(&mut recent, label, value); }
+    // 5. Next action for open work; the recorded result for closed work.
+    if closed(record) {
+        if let Some(text) = result_text(&record["result"]) { add(&mut sections, "결과", &text, Some(&text)); }
+    } else {
+        let mut needs_next = true;
+        if let Some(value) = next { needs_next = !add(&mut sections, "다음 행동", value, Some(value)); }
+        for value in &note.todo {
+            if add(&mut sections, if needs_next { "다음 행동" } else { "열린 TODO" }, value, Some(value)) { needs_next = false; }
+        }
+    }
+    // 6. Recent results.
+    if let Some(summary) = result_for(results, record).and_then(|v| nonempty(&v["summary"])) {
+        add(&mut sections, "최근 결과", summary, Some(summary));
+    }
+    if let Some(value) = nonempty(&report["user_reported_current_progress"]) { add(&mut sections, "진행", value, Some(value)); }
+    for value in note.history.iter().take(3) { add(&mut sections, "최근 진행", value, Some(value)); }
+    // 7. Goal and completion condition summaries; long originals fold.
+    let mut folded_total = 0;
+    for (label, value) in [("목표", goal), ("완료 조건", criteria), ("상세", nonempty(&report["current_description"]))] {
+        let Some(value) = value else { continue };
+        let (summary, folded) = if expanded { (value.to_owned(), 0) } else { fold(value, width) };
+        if !summary.trim().is_empty() && add(&mut sections, label, &summary, Some(value)) { folded_total += folded; }
     }
     for (i, value) in note.overview.iter().enumerate() {
-        add(&mut main, if goal.is_none() && i == 0 { "목표" } else { "개요" }, value);
-    }
-    let mut needs_next = next.is_none();
-    for value in &note.todo {
-        if add(&mut main, if needs_next { "다음 행동" } else { "열린 TODO" }, value) { needs_next = false; }
+        add(&mut sections, if goal.is_none() && i == 0 { "목표" } else { "개요" }, value, Some(value));
     }
     for value in &note.checks {
-        add(&mut main, if criteria.is_none() { "완료 조건 · 확인 항목" } else { "확인 항목" }, value);
+        add(&mut sections, if criteria.is_none() { "완료 조건 · 확인 항목" } else { "확인 항목" }, value, Some(value));
     }
-    let mut count = 0;
-    for value in &note.history {
-        if add(&mut recent, "최근 진행", value) { count += 1; }
-        if count == 3 { break; }
+    // 8. Links: issue keys only, never the raw source JSON.
+    if let Some(value) = nonempty(&record["source"]["key"]).or_else(|| nonempty(&record["source"]["identifier"])) {
+        add(&mut sections, "이슈", value, Some(value));
     }
-    for value in &note.issues { add(&mut links, "이슈", value); }
-    let sections = |lines: &mut Vec<String>, entries: Vec<(&str, String)>| {
-        let mut previous = "";
-        for (label, text) in entries {
-            if label != previous {
-                lines.push("─".repeat(width));
-                lines.extend(wrap(label, width).iter().map(|s| styled(s, "1;36", "1")));
-                previous = label;
-            }
-            lines.extend(wrap(&text, width));
-        }
+    for key in goal.map(issue_keys).unwrap_or_default() { add(&mut sections, "이슈", &key, Some(&key)); }
+    for value in &note.issues { add(&mut sections, "이슈", value, Some(value)); }
+
+    let draw = |lines: &mut Vec<String>, label: &str, entries: &[(String, bool)]| {
+        lines.push("─".repeat(width));
+        lines.extend(wrap(label, width).iter().map(|s| styled(s, "1;36", "1")));
+        for (text, _) in entries { lines.extend(wrap(text, width)); }
     };
-    sections(&mut lines, main);
+    let order = ["해야 할 일", "결과", "다음 행동", "열린 TODO", "최근 결과", "진행", "최근 진행",
+                 "목표", "완료 조건", "상세", "개요", "완료 조건 · 확인 항목", "확인 항목"];
+    for name in order {
+        if let Some((label, entries)) = sections.iter().find(|(n, _)| *n == name) { draw(&mut lines, label, entries); }
+    }
+    if folded_total > 0 { lines.extend(wrap(&format!("원문 접힘 · {folded_total}줄 · o 펼치기"), width).iter().map(|s| styled(s, "2", "2"))); }
     let children = children_of(task, record);
     if !children.is_empty() {
         lines.push("─".repeat(width));
         lines.extend(wrap("하위 작업", width));
         child_lines(&mut lines, &children, width, results);
     }
-    sections(&mut lines, recent);
-    sections(&mut lines, links);
+    if let Some((label, entries)) = sections.iter().find(|(n, _)| *n == "이슈") { draw(&mut lines, label, entries); }
+    // 9. Auxiliary block: execution record, timestamps, raw stage reason.
+    if expanded {
+        lines.push("─".repeat(width));
+        lines.extend(wrap("보조 정보", width).iter().map(|s| styled(s, "1;36", "1")));
+        let phase = nonempty(&record["phase"]).map(|p| format!(" · 실행 단계 {}", phase_label(p))).unwrap_or_default();
+        lines.extend(wrap(&format!("실행 상태 {}{phase}", execution_label(record)), width));
+        if let Some(name) = nonempty(&record["flow"]["name"]) { lines.extend(wrap(&format!("업무 정의 {name}"), width)); }
+        lines.extend(wrap(freshness(record, result_for(results, record)), width));
+        for (key, label) in [("received_at", "접수"), ("updated_at", "수정"), ("finished_at", "실행 종료")] {
+            if let Some(text) = nonempty(&record[key]) { lines.extend(wrap(&format!("{label}  {text}"), width)); }
+        }
+        if let Some(reason) = nonempty(&record["reason"]) { lines.extend(wrap(&format!("단계 근거  {reason}"), width)); }
+    } else {
+        lines.extend(wrap("o 펼치기 · 원문·실행 기록·시각·단계 근거", width).iter().map(|s| styled(s, "2", "2")));
+    }
     lines
 }
 
 #[cfg(test)]
 fn detail_lines(task: &Value, selected: Option<i64>, width: usize, results: Option<&Value>) -> Vec<String> {
     roots(task, 0).into_iter().find(|row| id(row) == selected)
-        .map(|row| detail(task, row, width, results, &notes::Note::default())).unwrap_or_default()
+        .map(|row| detail(task, row, width, results, None, &notes::Note::default(), false)).unwrap_or_default()
 }
 
 fn popup_snapshot(task: &Value) -> Value {
@@ -763,7 +888,9 @@ fn popup_snapshot(task: &Value) -> Value {
         "goal": nonempty(&record["goal"]).or_else(|| nonempty(&record["request_data"]["goal"])),
         "completion_criteria":nonempty(&record["completion_criteria"])
             .or_else(|| nonempty(&record["request_data"]["completion_criteria"])),
-        "result":record["result"].as_str(),
+        "result":record["result"].clone(), "progress":record["progress"].clone(),
+        "stage_pending":record["business_current_stage"]["state"] == "pending_evidence",
+        "finished_at":record["finished_at"],
         "user_report": {
             "current_description": record["user_report"]["current_description"],
             "user_reported_current_progress":record["user_report"]["user_reported_current_progress"],
@@ -775,7 +902,9 @@ fn popup_snapshot(task: &Value) -> Value {
     json!({"state":task["state"], "queue_api":task["queue_api"], "records":rows})
 }
 
-fn lookup_results(task: &Value) -> Receiver<Option<Value>> {
+type Lookup = (Option<Value>, Option<Value>);
+
+fn lookup_results(task: &Value) -> Receiver<Lookup> {
     // One read per popup, including direct children for stage freshness.
     let roots = roots(task, 0);
     let classes = roots.iter().filter_map(|row| Some((id(row)?, &row["classification"])))
@@ -788,15 +917,20 @@ fn lookup_results(task: &Value) -> Receiver<Option<Value>> {
         .map(str::to_owned);
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let mut args = vec!["results", "by-task"];
-        args.extend(ids.iter().map(String::as_str));
-        let value = cli.filter(|_| !ids.is_empty()).and_then(|cli| {
-            let raw = super::run(&cli, &args, Duration::from_secs(2)).ok()?;
-            let packet = serde_json::from_str::<Value>(&raw).ok()?;
-            packet["result"]["items"].as_object()?;
-            Some(packet["result"]["items"].clone())
-        });
-        let _ = sender.send(value);
+        let read = |command: [&str; 2]| {
+            let mut args = command.to_vec();
+            args.extend(ids.iter().map(String::as_str));
+            cli.as_ref().filter(|_| !ids.is_empty()).and_then(|cli| {
+                let raw = super::run(cli, &args, Duration::from_secs(2)).ok()?;
+                let packet = serde_json::from_str::<Value>(&raw).ok()?;
+                packet["result"]["items"].as_object()?;
+                Some(packet["result"]["items"].clone())
+            })
+        };
+        // Results first (existing contract), then this task's checklist; either may be absent.
+        let results = read(["results", "by-task"]);
+        let todos = read(["todo", "list"]);
+        let _ = sender.send((results, todos));
     });
     receiver
 }
@@ -818,6 +952,8 @@ pub fn popup(path: PathBuf) -> Result<()> {
     let _screen = super::Screen::open()?;
     let lookup = lookup_results(task);
     let mut results = None;
+    let mut todos = None;
+    let mut expanded = false;
     let mut lookup_failed = false;
     let mut notes = notes::Cache::new(crate::home());
     let mut output = io::stdout();
@@ -833,7 +969,7 @@ pub fn popup(path: PathBuf) -> Result<()> {
         let right = columns.saturating_sub(split + 1);
         let selected = list.position(&items).map(|index| items[index]);
         let note = notes.select(task, selected);
-        let mut details = selected.map(|row| detail(task, row, right, results.as_ref(), note))
+        let mut details = selected.map(|row| detail(task, row, right, results.as_ref(), todos.as_ref(), note, expanded))
             .unwrap_or_default();
         if lookup_failed && !details.is_empty() { details.extend(wrap("결과 조회 미확인", right)); }
         list.detail_top = list.detail_top.min(details.len().saturating_sub(body));
@@ -857,15 +993,16 @@ pub fn popup(path: PathBuf) -> Result<()> {
             }
         }
         if rows > 1 {
-            lines[rows - 1] = plain(&format!("{} · ▶ 선택 · f 분류 · ↓ j/ㅓ · ↑ k/ㅏ · ←→ 상세 스크롤 · Esc 닫기", FILTERS[list.filter].0), columns).into_bytes();
+            lines[rows - 1] = plain(&format!("{} · ▶ 선택 · f 분류 · ↓ j/ㅓ · ↑ k/ㅏ · ←→ 상세 스크롤 · o 펼치기 · Esc 닫기", FILTERS[list.filter].0), columns).into_bytes();
         }
         frame.paint(&mut output, width, lines)?;
         let mut received = false;
         while !event::poll(Duration::from_millis(200))? {
             if let Err(TryRecvError::Disconnected) = alive.try_recv() { return Ok(()); }
-            if let Ok(items) = lookup.try_recv() {
+            if let Ok((items, checklist)) = lookup.try_recv() {
                 lookup_failed = items.is_none();
                 results = items;
+                todos = checklist;
                 received = true;
                 break;
             }
@@ -881,6 +1018,7 @@ pub fn popup(path: PathBuf) -> Result<()> {
                 Some(KeyCode::Left) => list.detail_top = list.detail_top.saturating_sub(1),
                 Some(KeyCode::Right) => list.detail_top = (list.detail_top + 1).min(details.len().saturating_sub(body)),
                 Some(KeyCode::Char('f')) => list.next_filter(task, body),
+                Some(KeyCode::Char('o' | 'ㅐ')) => { expanded = !expanded; list.detail_top = 0; }
                 _ => {}
             },
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -1013,8 +1151,13 @@ mod tests {
             assert!(line.contains("▶ 계획") && line.width() <= width, "{line}");
         }
         let body = detail_lines(&task, Some(7), 90, None).join("\n");
-        assert!(body.contains("업무 상태 진행 중 · 실행 상태 대기"));
-        assert!(body.contains("custom v17"));
+        assert!(body.contains("업무 상태 진행 중 · 단계 계획 3/5"));
+        let state_line = body.lines().find(|line| line.contains("업무 상태 진행 중")).unwrap();
+        assert!(!state_line.contains("실행 상태"), "execution moves to the auxiliary block");
+        let record = &task["records"][0];
+        let expanded = detail(&task, record, 90, None, None, &notes::Note::default(), true).join("\n");
+        assert!(expanded.contains("실행 상태 대기"));
+        assert!(expanded.contains("custom v17"));
         assert_eq!(flow_line(&task["records"][2]["flow"], 40), "단계 정의 미확인");
         let mut row = json!({"request_data":{"definition":{"definition_id":"flow","version":2,
             "stages":[{"id":"x","label":"테스트"}]},"execution":{"definition_id":"flow",
@@ -1047,6 +1190,82 @@ mod tests {
             assert!(body.contains("원천 하위") && body.contains("끝"));
             assert_eq!(body.contains(" │ "), width >= 35);
         }
+    }
+
+    fn panel(record: Value, todos: Option<Value>, width: usize, expanded: bool) -> String {
+        let mut task = snapshot();
+        task["records"] = json!([record]);
+        let task = popup_snapshot(&task);
+        let row = &task["records"][0];
+        let lines = detail(&task, row, width, None, todos.as_ref(), &notes::Note::default(), expanded);
+        assert!(lines.iter().all(|line| plain(line, usize::MAX).width() <= width), "{lines:?}");
+        lines.iter().map(|line| plain(line, usize::MAX)).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn detail_p2b_01_closed_business_with_open_execution_shows_result_not_stale_next() {
+        // #22: business done by the user, execution ledger still running from intake.
+        let record = json!({"id":22,"classification":"work","text":"주문번호 보존건 — 아주 긴 제목이 이어져서 폭을 넘어가는 경우를 확인한다 (지시, 채널 이름까지)",
+            "business_status":"done","business_status_label":"완료","execution_status":"running","phase":"intake",
+            "business_current_stage":{"state":"pending_evidence","label":"현재 단계 근거 확인 대기",
+                "reason":"일반 등록은 실제 업무 위치나 선행 단계 완료를 증명하지 않는다."},
+            "result":{"outcome":"success","evidence":"사용자 확인 2026-12-17"},
+            "request_data":{"next_action":"도원진님 암호문 수령"}});
+        let body = panel(record.clone(), None, 120, false);
+        assert!(body.contains("업무 상태 완료 · 단계 미기록"));
+        assert!(body.contains("실행 기록 미종료 — 업무는 완료, 실행 원장 실행 중"));
+        assert!(body.contains("success · 사용자 확인 2026-12-17"));
+        assert!(!body.contains("도원진님"), "closed work hides the stale next action");
+        assert!(!body.contains("일반 등록은"), "fixed stage notice moves to the auxiliary block");
+        let narrow = panel(record, None, 40, false);
+        let head = narrow.lines().position(|line| line.contains("업무 상태")).unwrap();
+        assert_eq!(head, 2, "a long title is cut to two lines");
+        assert!(narrow.lines().nth(1).unwrap().ends_with('…'));
+        let expanded = panel(json!({"id":22,"classification":"work","text":"t","business_status":"done","business_status_label":"완료",
+            "execution_status":"running","phase":"intake","business_current_stage":{"state":"pending_evidence","reason":"고정 안내"}}),
+            None, 60, true);
+        assert!(expanded.contains("실행 상태 실행 중 · 실행 단계 접수"));
+    }
+
+    #[test]
+    fn detail_p2b_02_long_original_folds_and_issue_keys_become_links() {
+        let goal = "통합 범위를 확정한다.\n\n[실제 원천 연결]\n대표 BRPT-335: {\"issue_key\":\"BRPT-335\",\"kind\":\"issue\"}\n관련 DBA-288: {\"issue_key\":\"DBA-288\"}\n\n근거: /path/HANDOFF.md:2542 / 검증판본 4b5c\n[통합 전 보존]\n아주 긴 보존 기록";
+        let body = panel(json!({"id":19,"classification":"work","text":"추출","business_status":"queued","business_status_label":"대기",
+            "goal":goal,"user_report":{"next_action":"요청의 기존 요구·계획·승인 범위를 확인"}}), None, 70, false);
+        assert!(body.contains("통합 범위를 확정한다."));
+        assert!(!body.contains("{\"issue_key\"") && !body.contains("보존 기록") && !body.contains("검증판본"));
+        assert!(body.contains("원문 접힘 · 6줄 · o 펼치기"));
+        assert!(body.contains("BRPT-335") && body.contains("DBA-288"));
+        assert!(!body.contains("다음 행동"), "the registration default is not a next action");
+        let expanded = panel(json!({"id":19,"classification":"work","text":"추출","goal":goal}), None, 70, true);
+        assert!(expanded.contains("아주 긴 보존 기록"));
+    }
+
+    #[test]
+    fn detail_p2b_03_checklist_progress_memo_and_flags() {
+        let todos = json!({"5":{"todos":[{"id":1,"title":"API","status":"done","memo":"끝\n둘째 줄"},
+            {"id":2,"title":"TUI","status":"open","memo":null}],"todo_progress":{"done":1,"total":2,"percent":50,"complete":false}}});
+        let body = panel(json!({"id":5,"classification":"work","text":"보드","business_status":"in_progress",
+            "business_status_label":"진행 중"}), Some(todos.clone()), 60, false);
+        assert!(body.contains("진행 1/2"));
+        assert!(body.contains("해야 할 일") && body.contains("☑ API — 끝") && body.contains("☐ TUI"));
+        assert!(!body.contains("둘째 줄"));
+        let closed = panel(json!({"id":5,"classification":"work","text":"보드","business_status":"done",
+            "business_status_label":"완료","execution_status":"done"}), Some(todos), 60, false);
+        assert!(closed.contains("닫히지 않은 할 일 1건") && !closed.contains("실행 기록 미종료"));
+        let none = panel(json!({"id":6,"classification":"work","text":"할 일 없음","progress":{"numerator":1,"denominator":3}}), None, 60, false);
+        assert!(none.contains("진행 1/3") && !none.contains("해야 할 일"));
+    }
+
+    #[test]
+    fn detail_p2b_04_wrap_prefers_spaces_and_stays_lossless() {
+        let text = "식별자 cd4de956-e54b-4c21 경로 /Users/eunsol/Project";
+        for width in [6, 12, 20, 40] {
+            let lines = wrap(text, width);
+            assert_eq!(lines.concat(), text);
+            assert!(lines.iter().all(|line| line.width() <= width));
+        }
+        assert!(wrap(text, 30).iter().any(|line| line.contains("cd4de956-e54b-4c21")));
     }
 
     #[test]
